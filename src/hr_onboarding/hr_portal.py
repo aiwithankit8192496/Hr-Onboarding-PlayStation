@@ -589,6 +589,15 @@ body {
 }
 .hero-brand { display: flex; align-items: center; gap: 20px; }
 .hero-logo { display: block; height: 56px; width: auto; background: #fff; border-radius: 10px; padding: 5px 12px; box-sizing: border-box; flex: none; }
+/* The logo glows softly (still, when the device asks for less motion) */
+@keyframes logo-glow {
+  0%, 100% { box-shadow: 0 0 8px 1px rgba(56, 189, 248, 0.45), 0 0 18px 3px rgba(56, 189, 248, 0.20); }
+  50% { box-shadow: 0 0 16px 4px rgba(56, 189, 248, 0.85), 0 0 34px 10px rgba(56, 189, 248, 0.38); }
+}
+.hero-logo, .home-logo { animation: logo-glow 2.8s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .hero .hero-logo, .home .home-logo { animation: none; box-shadow: 0 0 14px 3px rgba(56, 189, 248, 0.6); }
+}
 .hero h1 { margin: 0 0 5px; font-size: 28px; }
 .hero p { margin: 0; color: #dce8ff; }
 .layout { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 20px; align-items: start; }
