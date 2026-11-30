@@ -12,7 +12,6 @@ import re
 import sys
 import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 from py_mini_racer import MiniRacer

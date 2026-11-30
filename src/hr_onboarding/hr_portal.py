@@ -15,7 +15,6 @@ Then open http://localhost:8001
 """
 
 import datetime
-import hmac
 import http.cookies
 import json
 import logging
@@ -29,10 +28,12 @@ from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from hr_onboarding import assets
+from hr_onboarding import bank_details as bank
+from hr_onboarding import flagging
 from hr_onboarding import hr_login
 from hr_onboarding import jsonlog
 from hr_onboarding import storage
@@ -205,13 +206,24 @@ def detail_payload(record):
 
     employee_id = record["employee_id"]
     token = record.get("access_token")
+    # Only applications saved with their form can be reopened by the employee
+    can_flag = bool(token) and storage.get_store().has_form(employee_id)
+
+    # The AI checks are shown with today's comparison rules (an older, stricter rule may have saved a
+    # difference that is not real). The saved record itself is not changed.
+    shown = record
+    verification = (record.get("bank_details") or {}).get("verification")
+    if verification:
+        shown = {**record, "bank_details": {**record["bank_details"], "verification": bank.recheck(verification)}}
 
     return {
-        "record": record,
+        "record": shown,
         "documents": list_documents(employee_id),
         "application_link": f"{ONBOARDING_URL}/?application={employee_id}&token={token}" if token else "",
-        # Only applications saved with their form can be reopened by the employee
-        "can_flag": bool(token) and storage.get_store().has_form(employee_id),
+        "can_flag": can_flag,
+        # What the AI agent could not match, as DRAFT flags for HR to edit, remove or send. Nothing is sent from here.
+        # Only while HR can still act on it: a decided or already-sent application gets none.
+        "agent_flags": flagging.agent_drafts(record) if can_flag and record.get("application_status") in ("New", "Pending") else [],
     }
 
 
@@ -369,6 +381,8 @@ async def request_changes(request: Request):
             continue
         if not note:
             return JSONResponse({"error": f"Please write what is wrong with {label or key}."}, status_code=400)
+        # PAN, Aadhaar and bank numbers never reach the employee in full
+        label, note = flagging.mask_sensitive(label), flagging.mask_sensitive(note)
         new_flags.append({
             "id": secrets.token_hex(4), "key": key, "label": label or key, "note": note,
             "raised_at": now, "status": "open",
@@ -388,6 +402,35 @@ async def request_changes(request: Request):
     save_record(record)
     jsonlog.set_employee(employee_id)
     log.info("HR flagged the application: %d new flag(s)", len(new_flags))
+
+    return JSONResponse(detail_payload(record))
+
+
+async def dismiss_agent_flag(request: Request):
+    """HR removes a flag the AI agent drafted, with a short reason. Who, when and which check are saved
+    on the record (dismissed_ai_flags) so the AI checks can be improved; the employee sees nothing."""
+
+    employee_id = request.path_params["employee_id"]
+    record = load_record(employee_id)
+
+    if record is None:
+        return not_found()
+
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        body = None
+
+    body = body if isinstance(body, dict) else {}
+    entry = flagging.dismiss(record, str(body.get("key") or ""), body.get("reason"), jsonlog.hr_user_var.get())
+
+    if isinstance(entry, str):
+        return JSONResponse({"error": entry}, status_code=400)
+
+    # Only the record is rewritten: nothing in the HR tables changes
+    storage.get_store().put_json("submission", employee_id, record)
+    jsonlog.set_employee(employee_id)
+    log.info("HR removed an AI flag (%s)", entry["key"])  # the reason and the values stay in the record only
 
     return JSONResponse(detail_payload(record))
 
@@ -607,7 +650,8 @@ input:focus, select:focus { outline: 2px solid var(--primary); outline-offset: -
 .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 button { font: inherit; cursor: pointer; }
 .btn { border-radius: 8px; font-weight: 600; padding: 8px 16px; border: 1px solid transparent; }
-.btn:disabled { opacity: 0.6; cursor: progress; }
+.btn:disabled { opacity: 0.6; cursor: not-allowed; }
+.btn.working:disabled { cursor: progress; }
 .btn.approve { background: var(--ok); color: #fff; }
 .btn.reject { background: var(--card); color: var(--error); border-color: #f1b8b3; }
 .btn.neutral { background: var(--card); color: var(--primary); border-color: var(--active-line); }
@@ -646,6 +690,8 @@ a:hover { text-decoration: underline; }
 .alert { padding: 12px 14px; border-radius: 8px; margin-bottom: 14px; }
 .alert.error { background: var(--error-bg); color: var(--error); }
 .alert.success { background: var(--ok-bg); color: var(--ok); }
+.home { display: flex; align-items: center; justify-content: center; min-height: 52vh; }
+.home-logo { display: block; width: min(338px, 70%); height: auto; background: #fff; border-radius: 16px; padding: 14px 28px; box-shadow: 0 0 0 1px var(--line); }
 .empty-state { text-align: center; color: var(--muted); padding: 60px 20px; }
 .empty-state div { font-size: 40px; }
 .lightbox {
@@ -743,6 +789,11 @@ summary { cursor: pointer; color: var(--primary); font-weight: 600; }
 .mark.bad:hover { color: var(--flag-ink-2); border-color: var(--flag-line); background: var(--flag-bg); }
 .mark.ok.on { background: var(--ok); border-color: var(--ok); color: #fff; }
 .mark.bad.on { background: #ea580c; border-color: #ea580c; color: #fff; }
+.mark.remove { color: var(--flag-ink-2); border-color: var(--flag-line); }
+.mark.remove:hover { background: var(--flag-bg); }
+.remove-ai { display: grid; gap: 8px; margin-top: 8px; padding: 10px; border: 1px solid var(--flag-line); border-radius: 10px; background: var(--flag-bg); font-size: 13px; }
+.remove-ai input { width: 100%; box-sizing: border-box; }
+.remove-ai .row { display: flex; gap: 6px; flex-wrap: wrap; }
 .flag-edit textarea { font: inherit; width: 100%; min-height: 64px; border: 1px solid var(--flag-line); background: var(--card); border-radius: 8px; padding: 8px 10px; }
 
 .ai-box { margin-top: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--card-soft); }
@@ -1107,8 +1158,17 @@ const CHECK_TEXT = { match: "✓ Matches", mismatch: "✕ Does not match", missi
 // until HR sends them back to the employee.
 const ReviewContext = React.createContext({
   canFlag: false, verified: new Set(), drafts: {}, flagByKey: {},
-  toggleVerified() {}, setDraft() {}, removeDraft() {},
+  toggleVerified() {}, setDraft() {}, removeDraft() {}, dismissAgentFlag: async () => null,
 });
+
+// PAN, Aadhaar and bank numbers are hidden in flag text (the server hides them again before anything
+// reaches the employee): EMCPK****G, XXXX XXXX 1234, XXXXXXXXXX6789. Same rules as flagging.mask_sensitive.
+function maskSensitive(text) {
+  return String(text ?? "")
+    .replace(/\b([A-Za-z]{5})\d{4}([A-Za-z])\b/g, "$1****$2")
+    .replace(/(?<!\d)\d{4}[ -]?\d{4}[ -]?(\d{4})(?!\d)/g, "XXXX XXXX $1")
+    .replace(/(?<!\d)\d{9,18}(?!\d)/g, (digits) => "X".repeat(digits.length - 4) + digits.slice(-4));
+}
 
 // The AI checks (bank_details.verification) that belong to a field or a document
 function aiChecksFor(key, checks) {
@@ -1124,11 +1184,53 @@ function aiChecksFor(key, checks) {
 
 // A ready-made flag note for what the AI could not match
 function aiSuggestion(checks) {
-  return checks.filter((item) => item.status !== "match").map((item) => {
+  return maskSensitive(checks.filter((item) => item.status !== "match").map((item) => {
     if (item.status === "mismatch") return `${item.check}: the document shows "${item.document}" but "${item.expected}" was expected.`;
     if (item.document && !item.expected) return `${item.check}: the document shows "${item.document}" but nothing was entered in the form.`;
     return `${item.check}: could not be found on the document.`;
-  }).join(" ");
+  }).join(" "));
+}
+
+// "Remove AI flag": HR says why the AI was wrong; the reason, HR user, time and check are saved
+function AgentFlagRemoval({ itemKey, asking, setAsking }) {
+  const { dismissAgentFlag } = React.useContext(ReviewContext);
+  const [reason, setReason] = useState("");
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  async function confirm() {
+    if (reason.trim().length < 3) { setError("Please give a short reason."); return; }
+    setBusy(true);
+    setError(null);
+    const problem = await dismissAgentFlag(itemKey, reason.trim());
+    setBusy(false);
+    if (problem) setError(problem);
+  }
+
+  if (!asking) {
+    return <button type="button" className="mark remove" onClick={() => setAsking(true)}>✕ Remove AI flag</button>;
+  }
+  return (
+    <div className="remove-ai">
+      <label>
+        Why is this not a problem? <small>(saved with your name and the time, to improve the AI checks)</small>
+        <input autoFocus maxLength={300} value={reason} placeholder="e.g. same company, written differently"
+          onChange={(event) => setReason(event.target.value)}
+          onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); confirm(); } }} />
+      </label>
+      {error && <div className="alert error" role="alert">{error}</div>}
+      <div className="row">
+        <button type="button" className="btn neutral" disabled={busy} onClick={confirm}>Remove flag</button>
+        <button type="button" className="btn neutral" disabled={busy} onClick={() => { setAsking(false); setError(null); }}>Cancel</button>
+      </div>
+    </div>
+  );
+}
+
+// The same control with its own open/closed state, for the Decision list
+function AgentFlagRemove({ itemKey }) {
+  const [asking, setAsking] = useState(false);
+  return <AgentFlagRemoval itemKey={itemKey} asking={asking} setAsking={setAsking} />;
 }
 
 function AiChecks({ checks, bare }) {
@@ -1159,6 +1261,7 @@ function ReviewControls({ itemKey, label, suggestion }) {
   const { canFlag, verified, drafts, flagByKey, toggleVerified, setDraft, removeDraft } = React.useContext(ReviewContext);
   const draft = drafts[itemKey];
   const previous = flagByKey[itemKey];
+  const [asking, setAsking] = useState(false);
   return (
     <div className="review-controls">
       {previous && (
@@ -1174,9 +1277,10 @@ function ReviewControls({ itemKey, label, suggestion }) {
           <button
             type="button"
             className={"mark bad" + (draft ? " on" : "")}
-            onClick={() => (draft ? removeDraft(itemKey) : setDraft(itemKey, label, suggestion || ""))}
+            onClick={() => (draft ? (draft.fromAgent ? setAsking(true) : removeDraft(itemKey)) : setDraft(itemKey, label, suggestion || ""))}
           >⚑ Flag</button>
         )}
+        {canFlag && draft && draft.fromAgent && <AgentFlagRemoval itemKey={itemKey} asking={asking} setAsking={setAsking} />}
       </div>
       {draft && (
         <div className="flag-edit">
@@ -1388,21 +1492,27 @@ function DocViewer({ docs, activeKey, onActive, employeeId, statusOf, children }
 // Employee detail: the seven-step review
 // ---------------------------------------------------------------
 
-function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onSaveVerification, updating, message }) {
+function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onDismissAgentFlag, onSaveVerification, updating, message }) {
   const { record, documents } = detail;
 
   const [stepIndex, setStepIndex] = useState(0);
   const [activeDocs, setActiveDocs] = useState({});
-  const [drafts, setDrafts] = useState({});
+  // The AI agent raises the first flags: what it could not match becomes a DRAFT flag (the server works it
+  // out from this record only, so opening it twice gives the same flags once). Nothing is sent to the
+  // employee until HR presses Send back; HR edits a note, removes a flag (with a reason) or adds its own.
+  const [drafts, setDrafts] = useState(() => Object.fromEntries(
+    (detail.can_flag ? detail.agent_flags || [] : []).map((flag) => [flag.key, { label: flag.label, note: flag.note, fromAgent: true }])
+  ));
   const [verified, setVerified] = useState(() => new Set((record.hr_verification && record.hr_verification.verified) || []));
   const [copied, setCopied] = useState(false);
+  const [actionHint, setActionHint] = useState(null);
 
   const flagByKey = {};
   (record.flags || []).forEach((flag) => { flagByKey[flag.key] = flag; });
   const openFlags = (record.flags || []).filter((flag) => flag.status === "open");
 
   const setDraft = (key, label, note) => {
-    setDrafts((current) => ({ ...current, [key]: { label, note } }));
+    setDrafts((current) => ({ ...current, [key]: { label, note, fromAgent: current[key] && current[key].fromAgent } }));
     setVerified((current) => { const next = new Set(current); next.delete(key); return next; });
   };
   const removeDraft = (key) => setDrafts((current) => {
@@ -1417,7 +1527,12 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onSaveVerifi
     });
     removeDraft(key);
   };
-  const reviewContext = { canFlag: detail.can_flag, verified, drafts, flagByKey, toggleVerified, setDraft, removeDraft };
+  const dismissAgentFlag = async (key, reason) => {
+    const problem = await onDismissAgentFlag(key, reason);
+    if (!problem) removeDraft(key);
+    return problem;
+  };
+  const reviewContext = { canFlag: detail.can_flag, verified, drafts, flagByKey, toggleVerified, setDraft, removeDraft, dismissAgentFlag };
 
   // Ticks are saved on the record shortly after HR makes them, so a review can be continued later
   const firstRun = useRef(true);
@@ -1597,6 +1712,17 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onSaveVerifi
   }, [decisionIndex]);
 
   const sendFlags = async () => {
+    // The button is always there; if something is missing, say exactly what
+    if (!draftList.length) {
+      setActionHint("Nothing to send yet. Flag a field or document in any step (the flag icon), write what is wrong, then send it back.");
+      return;
+    }
+    const noNote = draftList.filter(([, { note }]) => !note.trim()).map(([, { label }]) => label);
+    if (noNote.length) {
+      setActionHint(`Write what is wrong for: ${noNote.join(", ")}. Then press Send back again.`);
+      return;
+    }
+    setActionHint(null);
     const sent = await onRequestChanges(draftList.map(([key, { label, note }]) => ({ key, label, note })));
     if (sent) setDrafts({});
   };
@@ -1624,6 +1750,9 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onSaveVerifi
     URL.revokeObjectURL(url);
   };
   const approve = () => {
+    if (draftList.length) { setActionHint("Send the flags back to the employee first (or discard them), then approve."); return; }
+    if (openFlags.length) { setActionHint("Waiting for the employee to fix the flagged items before this can be approved."); return; }
+    setActionHint(null);
     if (notChecked.length && !window.confirm(`${notChecked.length} item${notChecked.length === 1 ? " is" : "s are"} not ticked as matching yet. Approve anyway?`)) return;
     onStatusChange("Approved");
   };
@@ -1735,10 +1864,11 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onSaveVerifi
 
           <div className="sub">⚑ Flags to send ({draftList.length})</div>
           {draftList.length === 0 && <p className="caption">No flags written. Flag a field or document in any step.</p>}
+          {draftList.some(([, { fromAgent }]) => fromAgent) && <p className="caption">The AI agent raised the flags marked above for what it could not match. Edit a note, remove a flag you disagree with (open it and press Flag again), or add your own, then send back, approve or reject.</p>}
           {draftList.length > 0 && (
             <ul className="flag-list">
-              {draftList.map(([key, { label, note }]) => (
-                <li key={key}><strong>{label}</strong>: {note.trim() || <em>write what is wrong</em>}</li>
+              {draftList.map(([key, { label, note, fromAgent }]) => (
+                <li key={key}><strong>{label}</strong>: {note.trim() || <em>write what is wrong</em>}{fromAgent && <small> (raised by the AI agent)</small>}{fromAgent && detail.can_flag && <AgentFlagRemove itemKey={key} />}</li>
               ))}
             </ul>
           )}
@@ -1746,19 +1876,16 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onSaveVerifi
       </div>
 
       <div className="actions">
-        {draftList.length > 0 && (
-          <button
-            type="button"
-            className="btn send"
-            disabled={updating || draftList.some(([, { note }]) => !note.trim())}
-            onClick={sendFlags}
-          >⚑ Send back to employee ({draftList.length})</button>
-        )}
         <button
           type="button"
-          className="btn approve"
-          disabled={updating || record.application_status === "Approved" || openFlags.length > 0 || draftList.length > 0}
-          title={openFlags.length ? "Waiting for the employee to fix the flagged items" : draftList.length ? "Send the flags first" : ""}
+          className={"btn send" + (updating ? " working" : "")}
+          disabled={updating}
+          onClick={sendFlags}
+        >⚑ Send back to employee{draftList.length ? ` (${draftList.length})` : ""}</button>
+        <button
+          type="button"
+          className={"btn approve" + (updating ? " working" : "")}
+          disabled={updating || record.application_status === "Approved"}
           onClick={approve}
         >✓ Approve</button>
         <button type="button" className="btn reject" disabled={updating || record.application_status === "Rejected"} onClick={reject}>✕ Reject</button>
@@ -1768,6 +1895,7 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onSaveVerifi
         {draftList.length > 0 && <button type="button" className="btn neutral" onClick={() => setDrafts({})}>Discard flags</button>}
         <button type="button" className="btn neutral" onClick={downloadApplication}>⬇ Download Application</button>
       </div>
+      {actionHint && <div className="alert error" role="alert">{actionHint}</div>}
 
       {detail.application_link && (
         <div className="link-row">
@@ -1908,7 +2036,6 @@ function App() {
     try {
       const data = await request("/api/employees");
       setEmployees(data);
-      setSelectedId((current) => current || (data[0] && data[0].employee_id) || null);
     } catch (error) {
       if (!silent) setListError(error.message);
     } finally {
@@ -1930,7 +2057,14 @@ function App() {
   }, [updatedApplications.length]);
 
   useEffect(() => {
-    if (!selectedId) return;
+    // Home: nobody selected, only the company logo is shown
+    if (!selectedId) {
+      history.replaceState(null, "", location.pathname + location.search);
+      setDetail(null);
+      setDetailError(null);
+      setMessage(null);
+      return;
+    }
     history.replaceState(null, "", `#${selectedId}`);
     setDetail(null);
     setDetailError(null);
@@ -1975,6 +2109,21 @@ function App() {
   }
 
   // Send HR's flags to the employee; true when they were saved
+  // Remove an AI-raised flag with a reason. Returns null, or the error text.
+  async function dismissAgentFlag(key, reason) {
+    try {
+      const data = await request(`/api/employees/${encodeURIComponent(selectedId)}/flag-dismissals`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key, reason }),
+      });
+      setDetail(data);
+      return null;
+    } catch (error) {
+      return error.message;
+    }
+  }
+
   async function requestChanges(flags) {
     setUpdating(true);
     setMessage(null);
@@ -2006,7 +2155,8 @@ function App() {
   return (
     <div className="page">
       <header className="hero">
-        <div className="hero-brand">
+        <div className="hero-brand" role="button" tabIndex={0} title="Home" style={{ cursor: "pointer" }}
+          onClick={() => setSelectedId(null)} onKeyDown={(event) => { if (event.key === "Enter") setSelectedId(null); }}>
           <img className="hero-logo" src="/assets/vendor/intensity-logo-v1.png" width="169" height="56" alt="Intensity: You First. Great Place To Work Certified 2026, India" />
           <div>
             <h1>HR Review Portal</h1>
@@ -2051,10 +2201,9 @@ function App() {
 
           {detailError && <div className="alert error" role="alert">{detailError}</div>}
 
-          {!loading && !employees.length && !listError && (
-            <div className="card empty-state">
-              <div>📭</div>
-              <p>No onboarding submissions yet.</p>
+          {!selectedId && (
+            <div className="home">
+              <img className="home-logo" src="/assets/vendor/intensity-logo-v1.png" width="338" height="112" alt="Intensity: You First. Great Place To Work Certified 2026, India" />
             </div>
           )}
 
@@ -2064,9 +2213,11 @@ function App() {
 
           {detail && (
             <EmployeeDetail
+              key={`${detail.record.employee_id}:${detail.record.resubmitted_at || detail.record.submitted_at}`}
               detail={detail}
               onStatusChange={changeStatus}
               onRequestChanges={requestChanges}
+              onDismissAgentFlag={dismissAgentFlag}
               onSaveVerification={saveVerification}
               updating={updating}
               message={message}
@@ -2327,6 +2478,7 @@ app = Starlette(
         Route("/api/employees/{employee_id}/photo", employee_photo),
         Route("/api/employees/{employee_id}/status", update_status, methods=["POST"]),
         Route("/api/employees/{employee_id}/flags", request_changes, methods=["POST"]),
+        Route("/api/employees/{employee_id}/flag-dismissals", dismiss_agent_flag, methods=["POST"]),
         Route("/api/employees/{employee_id}/verification", save_verification, methods=["POST"]),
     ],
     middleware=[Middleware(SecurityHeaders, portal="hr"), Middleware(SessionAuth), Middleware(GZipMiddleware, minimum_size=1024)],

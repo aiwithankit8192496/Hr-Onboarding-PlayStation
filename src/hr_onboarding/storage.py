@@ -568,9 +568,6 @@ class DynamoS3Store(S3Store):
         self.tables = {"submission": tables["applications"], "form": tables["forms"], "counter": tables["counters"]}
         self.ddb = boto3.client("dynamodb", region_name=s3_arguments[2] or None)
 
-    def _failed_condition(self, error):
-        return error.response["Error"]["Code"] == "ConditionalCheckFailedException"
-
     def _get_item(self, table, employee_id, **options):
         response = self.ddb.get_item(
             TableName=self.tables[table], Key={"employee_id": {"S": employee_id}}, ConsistentRead=True, **options

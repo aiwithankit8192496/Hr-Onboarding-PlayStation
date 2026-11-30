@@ -15,7 +15,6 @@ Used by employee_portal.py:
 """
 
 import datetime
-import re
 
 
 # ==========================================================
@@ -209,8 +208,6 @@ POLICIES = [
         ],
     },
 ]
-
-POLICY_KEYS = [policy["key"] for policy in POLICIES]
 
 # Sent to the page as JSON
 PAYLOAD = {

@@ -2,7 +2,6 @@ import json
 import os
 import sys
 import unittest
-from pathlib import Path
 from unittest import mock
 
 from hr_onboarding import hr_login

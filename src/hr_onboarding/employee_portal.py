@@ -35,11 +35,12 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware import Middleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from hr_onboarding import bank_details as bank
 from hr_onboarding import assets
+from hr_onboarding import flagging
 from hr_onboarding import jsonlog
 from hr_onboarding import policies
 from hr_onboarding import theme
@@ -154,9 +155,6 @@ EDUCATION_COLUMNS = [
     "Major Subject",
 ]
 
-# The education table always has exactly these rows, in this order
-EDUCATION_ROWS = ("10th", "12th", "Degree", "Certification")
-
 # Certificates rarely print marks; the certificate name goes in Major Subject
 CERTIFICATION_OPTIONAL_COLUMNS = ("% Marks",)
 
@@ -198,6 +196,24 @@ REQUIRED_FIELDS = {
 
 # Fields the employee may leave blank (still saved, as empty text)
 OPTIONAL_FIELDS = ("passport_number", "reason_for_leaving")
+
+# The Professional Experience fields. Only someone with work experience fills them (and then all of
+# them); a fresher leaves them empty.
+EXPERIENCE_FIELDS = (
+    "total_experience", "organisation", "period_from", "period_to", "joining_designation",
+    "last_designation", "joining_salary", "last_salary", "job_responsibility",
+)
+
+
+def has_experience(data):
+    """True when the form shows previous work: years above 0, or any other experience field filled."""
+
+    years = str(data.get("total_experience") or "").strip()
+
+    if years and not (years.isdigit() and int(years) == 0):
+        return True
+
+    return any(str(data.get(key) or "").strip() for key in EXPERIENCE_FIELDS[1:])
 
 # "To" date of the employment period for someone still working there
 PRESENT = "Present"
@@ -793,17 +809,21 @@ def validate(data, family, education, documents):
         "education": "filled" if education else "",
     }
 
+    experienced = has_experience(data)
+
     missing_fields = [
         label
         for label, key in REQUIRED_FIELDS.items()
-        if not str(values.get(key) or "").strip()
+        if not str(values.get(key) or "").strip() and (experienced or key not in EXPERIENCE_FIELDS)
     ]
 
     if missing_fields:
         return "Please complete: " + ", ".join(missing_fields)
 
-    if any(not all(row.values()) for row in family):
-        return "Please complete every column for each family member row you have filled."
+    for number, row in enumerate(family, 1):
+        empty = [column for column in FAMILY_COLUMNS if not row.get(column)]
+        if empty:
+            return f"Family Details, row {number}: please complete " + ", ".join(empty) + "."
 
     for row in education:
         # A certification often has no marks or major subject, so those are optional there
@@ -812,26 +832,27 @@ def validate(data, family, education, documents):
             if row["Qualification"].lower().startswith("certification")
             else ()
         )
-        if any(not value for column, value in row.items() if column not in optional):
+        empty = [column for column, value in row.items() if not value and column not in optional]
+        if empty:
             return (
-                f"Please complete every column for the {row['Qualification'] or 'education'} row."
+                f"Education Details, {row['Qualification'] or 'row'}: please complete " + ", ".join(empty) + "."
             )
 
     if data.get("gender") not in ("Male", "Female", "Other"):
-        return "Please select your gender."
+        return "Gender: please select Male, Female or Other."
 
     if not PAN_PATTERN.fullmatch(data["pan_number"].strip().upper()):
-        return "Enter a valid PAN number, for example ABCDE1234F."
+        return "PAN Number: enter a valid PAN number, for example ABCDE1234F."
 
     if not AADHAAR_PATTERN.fullmatch(re.sub(r"\s", "", data["aadhaar_number"])):
-        return "Enter a valid 12-digit Aadhaar number."
+        return "Aadhaar Number: enter a valid 12-digit Aadhaar number."
 
     error = policies.validate_policies(data)
     if error:
         return error
 
     if not data.get("declaration"):
-        return "Please accept the employee declaration."
+        return "Employee Declaration: please tick the box to confirm your information is correct."
 
     missing_documents = [
         label for key, (label, _) in DOCUMENTS.items() if not documents.get(key)
@@ -847,7 +868,7 @@ def validate(data, family, education, documents):
             return error
 
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", data["email"].strip()):
-        return "Please enter a valid email address."
+        return "Personal Email: please enter a valid email address."
 
     for key, label in PHONE_FIELDS.items():
         error = validate_phone(data.get(f"{key}_code"), data[key], label)
@@ -867,38 +888,40 @@ def validate(data, family, education, documents):
     birth_date = parse_date(data["dob"])
 
     if not birth_date or birth_date >= today:
-        return "Enter a valid Date of Birth in DD/MM/YYYY format."
+        return "Date of Birth: enter a valid date in DD/MM/YYYY format."
 
-    period_from = parse_date(data["period_from"])
-    is_present = data["period_to"].strip().lower() == PRESENT.lower()
-    period_to = today if is_present else parse_date(data["period_to"])
+    # A fresher leaves the whole Professional Experience section empty, so its checks are skipped
+    if experienced:
+        period_from = parse_date(data["period_from"])
+        is_present = data["period_to"].strip().lower() == PRESENT.lower()
+        period_to = today if is_present else parse_date(data["period_to"])
 
-    if not period_from or period_from > today:
-        return "Enter a valid employment period 'From' date in DD/MM/YYYY format."
+        if not period_from or period_from > today:
+            return "Period From: enter a valid employment period 'From' date in DD/MM/YYYY format."
 
-    if not period_to or period_to > today:
-        return "Enter a valid employment period 'To' date in DD/MM/YYYY format, or choose Present."
+        if not period_to or period_to > today:
+            return "Period To: enter a valid employment period 'To' date in DD/MM/YYYY format, or choose Present."
 
-    if period_to < period_from:
-        return "Employment period 'To' date cannot be before the 'From' date."
+        if period_to < period_from:
+            return "Period To: the employment period 'To' date cannot be before the 'From' date."
 
-    if period_from <= birth_date:
-        return "Employment period 'From' date must be after your Date of Birth."
+        if period_from <= birth_date:
+            return "Period From: the employment period 'From' date must be after your Date of Birth."
 
     # Whole numbers only (no decimals, signs or letters)
     if not re.fullmatch(r"\d{1,3}", data["age"].strip()):
-        return "Age must be a whole number, for example 28."
+        return "Age: must be a whole number, for example 28."
 
-    if not re.fullmatch(r"\d{1,2}", data["total_experience"].strip()):
-        return "Total Experience must be a whole number of years, for example 5."
+    if data["total_experience"].strip() and not re.fullmatch(r"\d{1,2}", data["total_experience"].strip()):
+        return "Total Experience: must be a whole number of years, for example 5."
 
     actual_age = calculate_age(data["dob"])
 
     if actual_age != int(data["age"]):
-        return f"Age does not match DOB. Calculated age is {actual_age}."
+        return f"Age: does not match your Date of Birth. The calculated age is {actual_age}."
 
-    if int(data["total_experience"]) >= actual_age:
-        return "Total Experience cannot be more than your age."
+    if int(data["total_experience"] or 0) >= actual_age:
+        return "Total Experience: cannot be more than your age."
 
     return None
 
@@ -987,7 +1010,7 @@ def build_record(data, family, education, employee_id=None):
         "education_details": education,
 
         "professional_details": {
-            "total_experience": int(data["total_experience"]),
+            "total_experience": int(data["total_experience"] or 0),
             "last_organization": data["organisation"],
             "last_designation": data["last_designation"],
             "employment_history": {
@@ -1290,8 +1313,17 @@ async def submit(request: Request):
 
         bank_files, payslip_count = await bank.read_uploads(form, uploaded)
 
+    # Which documents arrived, by name (direct mode: the names the browser sent)
+    sent_documents = set(sent_keys) if direct else {key for key, content in bank_files.items() if content}
+
     error = (
         validate(data, family, education, documents)
+        or (
+            has_experience(data)
+            and bank.missing_experience_documents(
+                sent_documents, data["period_to"].strip().lower() == PRESENT.lower()
+            )
+        )
         or next(
             filter(None, (check_file(*OPTIONAL_DOCUMENTS[key], content)
                           for key, content in optional_documents.items())),
@@ -1321,6 +1353,9 @@ async def submit(request: Request):
     if existing:
         # Back to HR as New. The flags it answered are marked resolved, for HR to re-check.
         record["access_token"] = existing["access_token"]
+        # What HR removed from the AI's flags stays removed for the same finding
+        if existing.get("dismissed_ai_flags"):
+            record["dismissed_ai_flags"] = existing["dismissed_ai_flags"]
         record["submitted_at"] = existing.get("submitted_at", record["submitted_at"])
         record["resubmitted_at"] = now
         record["resubmission_count"] = existing.get("resubmission_count", 0) + 1
@@ -1475,7 +1510,7 @@ async def application(request: Request):
         "name": record.get("personal_information", {}).get("name", ""),
         "status": "New" if status == "Pending HR Review" else status,
         "editable": editable,
-        "flags": [flag for flag in record.get("flags", []) if flag.get("status") == "open"],
+        "flags": [flagging.masked_flag(flag) for flag in record.get("flags", []) if flag.get("status") == "open"],
         "form": store.get_json("form", employee_id) if editable else None,
         "documents": [
             {"key": key, "filename": filename}
@@ -2423,9 +2458,9 @@ const SECTIONS = [
   { id: "personal", title: "Personal Information", subtitle: "Identity documents, basic details and contacts", icon: "user" },
   { id: "family", title: "Family Details", subtitle: "Members of your immediate family", icon: "users" },
   { id: "education", title: "Education", subtitle: "Your qualifications and highest certificate", icon: "cap" },
-  { id: "experience", title: "Professional Experience", subtitle: "Details of your previous employment", icon: "briefcase" },
+  { id: "experience", title: "Professional Experience", subtitle: "Details of your previous employment. Freshers can skip this section.", icon: "briefcase" },
   { id: "references", title: "References", subtitle: "Two senior colleagues from your last organisation", icon: "chat" },
-  { id: "bank", title: "Bank Details", subtitle: "Bank account, last 6 payslips and relieving letter", icon: "building" },
+  { id: "bank", title: "Bank Details", subtitle: "Bank account details. The last 6 payslips and the relieving letter are needed only if you have work experience.", icon: "building" },
   { id: "policies", title: "Company Policies", subtitle: "Read and sign the NDA, Statutory Declaration, Anti-Bribery and HR Policy", icon: "file" },
   { id: "declaration", title: "Review & Submit", subtitle: "Check all your information, then confirm and submit", icon: "shield" },
 ];
@@ -2444,9 +2479,9 @@ const STEP_OF = Object.fromEntries(
   STEPS.flatMap((step, index) => step.sections.map((id) => [id, index]))
 );
 
-// Sections the employee may skip: they never block Next, and do not count towards the progress %
-const OPTIONAL_SECTIONS = ["bank"];
-const REQUIRED_SECTIONS = SECTIONS.filter(({ id }) => !OPTIONAL_SECTIONS.includes(id));
+// The Bank Details step blocks Next (and counts towards the progress %) only for someone with work
+// experience, who must upload payslips and a relieving letter. A fresher can skip it.
+const requiredSections = (experienced) => SECTIONS.filter(({ id }) => id !== "bank" || experienced);
 
 const PERSONAL_KEYS = [
   "name", "father_name", "dob", "age", "pan_number", "aadhaar_number", "mobile",
@@ -2608,8 +2643,28 @@ const formatBytes = (bytes) =>
     ? `${Math.max(1, Math.round(bytes / 1024))} KB`
     : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
+// Work experience: the resume names an employer or years of work, or the form does. A fresher
+// (nothing found, years 0) does not fill the experience section or upload payslips.
+function hasExperience(form, resumeData) {
+  const worked = (value) => { const text = String(value ?? "").trim(); return text !== "" && !/^0+$/.test(text); };
+  return (
+    worked(form.total_experience) ||
+    worked(resumeData?.total_experience) ||
+    filled(resumeData?.organisation) ||
+    EXPERIENCE_KEYS.slice(1).some((key) => filled(form[key]))
+  );
+}
+
+// Documents someone with work experience must upload (no relieving letter while still working)
+function experienceDocumentsMissing(form, files) {
+  return [
+    ...(files.payslips.length >= 1 ? [] : [`Payslips (upload at least 1, up to ${PAYSLIP_COUNT})`]),
+    ...(form.period_to === "Present" || files.relieving_letter ? [] : [DOCUMENT_LABELS.relieving_letter]),
+  ];
+}
+
 // Which sections are complete, for the progress stepper
-function sectionCompletion(form, files) {
+function sectionCompletion(form, files, experienced) {
   const allFilled = (keys) => keys.every((key) => filled(form[key]));
   return {
     personal:
@@ -2620,9 +2675,9 @@ function sectionCompletion(form, files) {
     education:
       form.education.some((row) => rowHasData(row, ["Qualification"])) &&
       Boolean(files.education_certificate),
-    experience: allFilled(EXPERIENCE_KEYS),
+    experience: !experienced || allFilled(EXPERIENCE_KEYS),
     references: allFilled(REFERENCE_KEYS),
-    bank: bankComplete(form, files),
+    bank: experienced ? experienceDocumentsMissing(form, files).length === 0 : bankComplete(form, files),
     policies: policiesComplete(form),
     declaration: form.declaration,
   };
@@ -2644,6 +2699,7 @@ function missingItems(form, files, sectionId) {
     ],
     experience: () => emptyKeys(EXPERIENCE_KEYS),
     references: () => emptyKeys(REFERENCE_KEYS),
+    bank: () => experienceDocumentsMissing(form, files),
     policies: () => ["Company Policies (open and sign every policy)"],
     declaration: () => ["Employee Declaration"],
   };
@@ -4206,10 +4262,6 @@ function App() {
     if (restored && !record && !EDIT_LINK) saveDraftFiles(files).catch(() => {});
   }, [restored, record, files]);
 
-  useEffect(() => {
-    if (record) window.scrollTo({ top: 0, behavior: "smooth" });
-  }, [record]);
-
   // Each new step starts at the top of the form
   useEffect(() => {
     if (firstRender.current) { firstRender.current = false; return; }
@@ -4217,15 +4269,17 @@ function App() {
   }, [step]);
 
   const errors = fieldErrors(form, attempted);
-  const completion = sectionCompletion(form, files);
-  const doneCount = REQUIRED_SECTIONS.filter(({ id }) => completion[id]).length;
-  const percent = Math.round((doneCount / REQUIRED_SECTIONS.length) * 100);
+  const experienced = hasExperience(form, resumeData);
+  const completion = sectionCompletion(form, files, experienced);
+  const required = requiredSections(experienced);
+  const doneCount = required.filter(({ id }) => completion[id]).length;
+  const percent = Math.round((doneCount / required.length) * 100);
   const stepDone = STEPS.map(({ sections }) => sections.every((id) => completion[id]));
 
   // What still stops the employee from leaving a step. All the inline field
   // checks (dates, phones, PAN, Aadhaar) are on Personnel Information fields.
   const stepBlockers = (index) => ({
-    missing: STEPS[index].sections.filter((id) => !completion[id] && !OPTIONAL_SECTIONS.includes(id)),
+    missing: STEPS[index].sections.filter((id) => !completion[id] && required.some((section) => section.id === id)),
     invalid: index === 0 && Object.keys(fieldErrors(form, true)).length > 0,
   });
   const stepReady = (index) => {
@@ -4442,6 +4496,11 @@ function App() {
       setStep(0);
       setAttempted(true);
       setStepError(`Please fix: ${invalidItems(form).join("; ")}.`);
+      return;
+    }
+    const missingNames = required.filter(({ id }) => !completion[id]).flatMap(({ id }) => missingItems(form, files, id));
+    if (missingNames.length) {
+      setSubmitError(`Please complete: ${missingNames.join(", ")}.`);
       return;
     }
     setSubmitting(true);
@@ -4779,19 +4838,24 @@ function App() {
 
             {/* 4. Experience */}
             <Section id="experience" done={completion.experience}>
+              <Alert type="info">
+                {experienced
+                  ? "Your resume or details show previous work experience, so please fill every field below."
+                  : "Fresher? Leave this section empty. It is needed only if you have worked before (or your resume mentions a company)."}
+              </Alert>
               <div className="grid">
-                <Field label="Total Experience (Years)" required badge={autoBadge("total_experience")} error={errors.total_experience} hint="Whole years, e.g. 5">
+                <Field label="Total Experience (Years)" required={experienced} badge={autoBadge("total_experience")} error={errors.total_experience} hint="Whole years, e.g. 5">
                   <WholeNumberInput maxLength={2} placeholder="e.g. 5" {...bindValue("total_experience")} />
                 </Field>
-                <Field label="Last Organisation" required badge={autoBadge("organisation")}><input {...bind("organisation")} /></Field>
+                <Field label="Last Organisation" required={experienced} badge={autoBadge("organisation")}><input {...bind("organisation")} /></Field>
               </div>
 
               <div className="sub-label">Period</div>
               <div className="grid">
-                <Field label="From" required badge={autoBadge("period_from")} error={errors.period_from} hint="DD/MM/YYYY">
+                <Field label="From" required={experienced} badge={autoBadge("period_from")} error={errors.period_from} hint="DD/MM/YYYY">
                   <DateInput {...bindValue("period_from")} />
                 </Field>
-                <Field label="To" required group badge={autoBadge("period_to")} error={errors.period_to} hint="DD/MM/YYYY, or tick Present">
+                <Field label="To" required={experienced} group badge={autoBadge("period_to")} error={errors.period_to} hint="DD/MM/YYYY, or tick Present">
                   {form.period_to === "Present"
                     ? <input value="Present" readOnly data-key="period_to" />
                     : <DateInput {...bindValue("period_to")} />}
@@ -4808,19 +4872,19 @@ function App() {
 
               <div className="sub-label">Designation</div>
               <div className="grid">
-                <Field label="At the Time of Joining" required badge={autoBadge("joining_designation")}><input {...bind("joining_designation")} /></Field>
-                <Field label="Last Position Held" required badge={autoBadge("last_designation")}><input {...bind("last_designation")} /></Field>
+                <Field label="At the Time of Joining" required={experienced} badge={autoBadge("joining_designation")}><input {...bind("joining_designation")} /></Field>
+                <Field label="Last Position Held" required={experienced} badge={autoBadge("last_designation")}><input {...bind("last_designation")} /></Field>
               </div>
 
               <div className="sub-label">Gross Salary Drawn</div>
               <div className="grid">
-                <Field label="At the Time of Joining" required><input placeholder="₹" {...bind("joining_salary")} /></Field>
-                <Field label="Last Drawn" required><input placeholder="₹" {...bind("last_salary")} /></Field>
+                <Field label="At the Time of Joining" required={experienced}><input placeholder="₹" {...bind("joining_salary")} /></Field>
+                <Field label="Last Drawn" required={experienced}><input placeholder="₹" {...bind("last_salary")} /></Field>
               </div>
 
               <div className="sub-label">Role</div>
               <div className="grid">
-                <Field label="Job Responsibility" required wide badge={autoBadge("job_responsibility")}><textarea {...bind("job_responsibility")} /></Field>
+                <Field label="Job Responsibility" required={experienced} wide badge={autoBadge("job_responsibility")}><textarea {...bind("job_responsibility")} /></Field>
                 <Field label="Reason for Leaving" wide><textarea {...bind("reason_for_leaving")} /></Field>
               </div>
             </Section>
@@ -4845,7 +4909,7 @@ function App() {
             {/* Step 2: Bank details (bank_details.py) */}
             <div className="step-panel" hidden={step !== 1}>
             <Section id="bank" done={completion.bank}>
-              <BankDetails form={form} update={update} files={files} setFile={setFile} />
+              <BankDetails form={form} update={update} files={files} setFile={setFile} experienced={experienced} />
             </Section>
             </div>
 
@@ -4890,7 +4954,7 @@ function App() {
                 >
                   {submitting ? <><span className="spinner" />Submitting…</> : "Submit onboarding"}
                 </button>
-                <span className="submit-hint">{doneCount} of {REQUIRED_SECTIONS.length} required sections complete</span>
+                <span className="submit-hint">{doneCount} of {required.length} required sections complete</span>
                 <button type="button" className="btn btn-ghost" onClick={() => goToStep(2)}>
                   ← Back to {STEPS[2].title}
                 </button>

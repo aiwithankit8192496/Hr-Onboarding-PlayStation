@@ -7,8 +7,6 @@ refuses a stored hash weaker than them (a test below proves it). Run with `pytho
 files with plain `python -m unittest` skips this file and is only slower, not different.
 """
 
-import sys
-from pathlib import Path
 
 import pytest
 

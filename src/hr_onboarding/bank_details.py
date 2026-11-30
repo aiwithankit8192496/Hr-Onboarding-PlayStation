@@ -41,7 +41,7 @@ IFSC_PATTERN = re.compile(r"[A-Z]{4}0[A-Z0-9]{6}")
 ACCOUNT_PATTERN = re.compile(r"\d{9,18}")
 
 TITLES = {"mr", "mrs", "ms", "miss", "shri", "sri", "smt", "kumari", "dr"}
-COMPANY_WORDS = {"pvt", "private", "ltd", "limited", "llp", "inc", "co", "company", "the"}
+COMPANY_WORDS = {"pvt", "private", "ltd", "limited", "llp", "inc", "co", "company", "the", "and"}
 
 
 # ==========================================================
@@ -113,14 +113,49 @@ def words(text, drop=()):
 
 
 def same_name(first, second):
-    """Names match if every word of the shorter one is in the longer (initials allowed)."""
+    """Names match if every word of the shorter one is in the longer (initials allowed).
+
+    Case, punctuation and extra spaces never matter, and neither does where the spaces fall
+    ("Anil Kumar" and "Anilkumar" are the same name).
+    """
 
     a, b = sorted((words(first, TITLES), words(second, TITLES)), key=len)
 
     if not a:
         return None
 
+    if "".join(words(first, TITLES)) == "".join(words(second, TITLES)):
+        return True
+
     return all(any(w == v or (len(w) == 1 and v.startswith(w)) for v in b) for w in a)
+
+
+def singular(word):
+    return word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
+
+
+def same_company(first, second):
+    """Company names match ignoring case, spaces, punctuation and the legal ending ("Pvt Ltd" and
+    "Private Limited" are the same), and one trailing "s" ("Constructions" / "Construction")."""
+
+    a, b = (words(text, COMPANY_WORDS) for text in (first, second))
+
+    if not a or not b:
+        return None
+
+    if "".join(map(singular, a)) == "".join(map(singular, b)):
+        return True
+
+    # One name inside the other (a brand word left out)
+    short, long = sorted((a, b), key=len)
+
+    return all(any(singular(w) == singular(v) for v in long) for w in short)
+
+
+def same_text(first, second):
+    """Equal once spaces, punctuation and case are ignored (PAN numbers, dates)."""
+
+    return re.sub(r"\W", "", str(first)).upper() == re.sub(r"\W", "", str(second)).upper()
 
 
 def same_address(first, second):
@@ -157,8 +192,7 @@ def verify(bank, extracted, identity):
     payslip = extracted.get("payslip") or {}
     letter = extracted.get("relieving_letter") or {}
     name = identity.get("name")
-    exact = lambda a, b: re.sub(r"\W", "", a).upper() == re.sub(r"\W", "", b).upper()
-    company = lambda a, b: same_name(" ".join(words(a, COMPANY_WORDS)), " ".join(words(b, COMPANY_WORDS)))
+    exact, company = same_text, same_company
 
     address = lambda a, b: same_address(a, b) or same_address(a, identity.get("current_address"))
 
@@ -171,6 +205,25 @@ def verify(bank, extracted, identity):
         check("Relieving letter name", letter.get("employee_name"), name, same_name, "PAN / Aadhaar name"),
         check("Relieving letter organisation", letter.get("organisation"), identity.get("organisation"), company, "Last organisation"),
         check("Last working day", letter.get("last_working_day"), "" if str(identity.get("period_to")).lower() == "present" else identity.get("period_to"), exact, "Employment period 'To'"),
+    ]
+
+
+# How each stored check is compared (the address check also looks at the current address, so it is kept as stored)
+RECHECK = {
+    "Account holder name": same_name, "Payslip name": same_name, "Relieving letter name": same_name,
+    "Payslip PAN": same_text, "Payslip date of birth": same_text, "Last working day": same_text,
+    "Relieving letter organisation": same_company,
+}
+
+
+def recheck(checks):
+    """The stored checks, compared again with today's rules from the values they saved. Records
+    checked by an older, stricter rule stop showing differences that are not real ones."""
+
+    return [
+        check(item["check"], item.get("document"), item.get("expected"), RECHECK[item["check"]], item.get("source"))
+        if item.get("check") in RECHECK else item
+        for item in checks
     ]
 
 
@@ -189,6 +242,27 @@ async def read_uploads(form, uploaded):
         files[key] = await file.read() if file else None
 
     return files, len(payslips)
+
+
+def missing_experience_documents(present, still_working):
+    """The error for someone with work experience who left out the payslips (at least one, up to the last
+    6) or the relieving letter (a fresher uploads neither). A relieving letter is not asked while the job
+    is still going on."""
+
+    payslips = sum(1 for n in range(1, PAYSLIP_COUNT + 1) if f"payslip_{n}" in present)
+    missing = []
+
+    if payslips < 1:
+        missing.append(f"Payslips (upload at least 1, up to {PAYSLIP_COUNT})")
+
+    if not still_working and "relieving_letter" not in present:
+        missing.append("Relieving Letter")
+
+    if not missing:
+        return None
+
+    return ("Bank Details - please upload " + ", ".join(missing)
+            + ". They are needed because you have previous work experience.")
 
 
 def validate_uploads(files, payslip_count, check_file):
@@ -289,8 +363,8 @@ const INITIAL_BANK = {
   branch_address: "", current_address: "", extracted: null,
 };
 
-// Bank details are optional (see OPTIONAL_SECTIONS: this step never blocks the employee from
-// moving on), but it only shows as complete once the account has really been filled in
+// The account details are optional (only the payslips and relieving letter of someone with work
+// experience block the step), but it shows as complete once the account has really been filled in
 const bankComplete = (form) =>
   ["account_holder", "account_number", "ifsc", "bank_name"].every((key) => filled(form.bank[key]));
 
@@ -362,7 +436,7 @@ function BankChecks({ checks }) {
   );
 }
 
-function BankDetails({ form, update, files, setFile }) {
+function BankDetails({ form, update, files, setFile, experienced }) {
   const [reading, setReading] = useState(false);
   const [message, setMessage] = useState(null);
   const [checks, setChecks] = useState(null);
@@ -401,7 +475,9 @@ function BankDetails({ form, update, files, setFile }) {
   return (
     <>
       <div className="group">
-        <GroupHead icon="file" title="Documents" description="Optional. Upload a cancelled cheque or passbook front page, your last 6 payslips and your relieving letter, then click Fetch bank details." />
+        <GroupHead icon="file" title="Documents" description={experienced
+          ? "Required because you have work experience: upload at least 1 payslip (up to the last 6) and your relieving letter (not needed while you still work there). A cancelled cheque or passbook page is optional. Then click Fetch bank details."
+          : "Optional for freshers. If you have worked before, upload your last 6 payslips and relieving letter. A cancelled cheque or passbook page can also help. Then click Fetch bank details."} />
         <div className="bank-uploads">
           <ImageUpload title="Bank Proof" side="Cheque / Passbook" icon="id" ratios={CARD_RATIOS} docKey="bank_proof"
             file={files.bank_proof} onChange={setFile("bank_proof")} />

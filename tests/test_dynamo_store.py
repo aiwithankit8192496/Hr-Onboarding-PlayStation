@@ -441,7 +441,7 @@ class PortalTests(AwsTestCase):
     def keys(self):
         return ["aadhaar_front", "aadhaar_back", "pan", "photo", "education_certificate"]
 
-    def form_data(self):
+    def form_data(self, experienced=False):
         data = {key: "x" for key in self.portal.REQUIRED_FIELDS.values()}
         data.update(
             dob="01/01/1995", age=str(self.portal.calculate_age("01/01/1995")), pan_number="ABCDE1234F",
@@ -456,6 +456,9 @@ class PortalTests(AwsTestCase):
             reason_for_leaving="",
             policies={"designation": "Engineer", "signature": "A B", "statutory_answers": {}},
         )
+        if not experienced:
+            # a fresher: the whole Professional Experience section is empty (years 0)
+            data.update({key: "" for key in self.portal.EXPERIENCE_FIELDS}, total_experience="0")
         return data
 
     def upload_urls(self, keys=None, **extra):
@@ -472,9 +475,9 @@ class PortalTests(AwsTestCase):
                 ContentType="application/pdf" if name.endswith(".pdf") else "image/jpeg", ServerSideEncryption="AES256",
             )
 
-    def submit(self, session, uploaded=None, **extra):
+    def submit(self, session, uploaded=None, experienced=False, **extra):
         fields = {
-            "data": json.dumps(self.form_data()), "direct": "1",
+            "data": json.dumps(self.form_data(experienced)), "direct": "1",
             "uploaded": json.dumps(uploaded or self.keys()), "upload_id": session["upload_id"], **extra,
         }
         return self.client.post("/api/submit", data=fields)
@@ -541,6 +544,61 @@ class PortalTests(AwsTestCase):
         restricted = [item["Key"] for item in self.s3.list_objects_v2(Bucket=RESTRICTED).get("Contents", [])]
         self.assertIn("hr/employee_sensitive_details/IGTPL001.parquet", restricted)
 
+    def test_a_fresher_can_skip_the_experience_section_payslips_and_relieving_letter(self):
+        session = self.upload_urls()
+        self.upload(session)
+
+        reply = self.submit(session)
+
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json()["professional_details"]["total_experience"], 0)
+
+    def test_someone_with_experience_must_upload_payslips_and_name_what_is_missing(self):
+        session = self.upload_urls()
+        self.upload(session)
+
+        reply = self.submit(session, experienced=True)
+
+        self.assertEqual(reply.status_code, 400)
+        self.assertIn("Payslips (upload at least 1, up to 6)", reply.json()["error"])
+        self.assertNotIn("Relieving Letter", reply.json()["error"])  # still working there (Present)
+        self.assertEqual(self.store.list_ids(), [])
+
+    def test_experience_fields_are_required_once_any_of_them_is_filled(self):
+        data = self.form_data()
+        data["organisation"] = "Acme"  # a company is named, the rest is empty
+
+        self.assertTrue(self.portal.has_experience(data))
+        error = self.portal.validate(data, [], [], {})
+        self.assertIn("Please complete:", error)
+        self.assertIn("Designation at Joining", error)
+        self.assertIn("Period From", error)
+
+    def test_a_job_that_has_ended_also_needs_the_relieving_letter(self):
+        payslips = [f"payslip_{n}" for n in range(1, 7)]
+        session = self.upload_urls(self.keys() + payslips)
+        self.upload(session, self.keys() + payslips)
+        data = self.form_data(experienced=True)
+        data["period_to"] = "01/01/2024"
+        fields = {"data": json.dumps(data), "direct": "1", "uploaded": json.dumps(self.keys() + payslips),
+                  "upload_id": session["upload_id"]}
+
+        reply = self.client.post("/api/submit", data=fields)
+
+        self.assertEqual(reply.status_code, 400)
+        self.assertIn("Relieving Letter", reply.json()["error"])
+        self.assertNotIn("Payslips", reply.json()["error"])
+
+    def test_experienced_with_a_single_payslip_is_accepted_while_still_working(self):
+        payslips = ["payslip_1"]
+        session = self.upload_urls(self.keys() + payslips)
+        self.upload(session, self.keys() + payslips)
+
+        reply = self.submit(session, uploaded=self.keys() + payslips, experienced=True)
+
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json()["professional_details"]["total_experience"], 3)
+
     def test_a_retry_after_a_missing_file_works_and_claimed_no_id_in_between(self):
         session = self.upload_urls()
         self.upload(session, keys=self.keys()[:-1])  # the certificate never arrives
@@ -551,7 +609,7 @@ class PortalTests(AwsTestCase):
         self.assertIn("was not received", reply.json()["error"])
         self.assertIsNone(self.counter_item())  # validation failed before any ID was claimed
         self.assertEqual(self.store.list_ids(), [])
-        self.assertEqual(self.docs_keys().count(f"onboarding/employees/IGTPL001/documents/pan.jpg"), 0)
+        self.assertEqual(self.docs_keys().count("onboarding/employees/IGTPL001/documents/pan.jpg"), 0)
 
         # the page asks for fresh links with the same upload id, sends the missing file, submits again
         again = self.upload_urls(upload_id=session["upload_id"])
