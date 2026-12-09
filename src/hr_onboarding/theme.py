@@ -1,6 +1,6 @@
 """
 Light / dark / default colour theme shared by both frontends (the onboarding portal in
-employee_portal.py and the HR portal in hr_portal.py).
+employee_portal.py and the HR portal in hr_portal.py), and the one ActionButton every button that does work uses.
 
 Default follows the device setting (prefers-color-scheme); Light and Dark are the user's own
 choice, kept in localStorage. The head script puts the result on <html data-theme="light|dark">
@@ -45,9 +45,59 @@ CSS = r"""
 .theme-toggle.on-dark button:hover { color: #fff; }
 .theme-toggle.on-dark button.on { background: #fff; color: #142d59; }
 @media (max-width: 640px) { .theme-toggle button { padding: 4px 7px; font-size: 12px; } }
+
+/* ---------- ActionButton: the same small spinner and working text on every button that does work ---------- */
+.action-button.is-busy, .action-button.is-busy:disabled { cursor: progress; }
+.action-spinner { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -2px; border: 2px solid currentColor;
+  border-top-color: transparent; border-radius: 50%; opacity: 0.85; animation: action-spin 0.7s linear infinite; }
+.action-error { display: inline-block; margin-left: 8px; color: var(--error, #c0392b); font-size: 13.5px; align-self: center; }
+@keyframes action-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .action-spinner { animation-duration: 1.6s; } }
 """
 
 SCRIPT = r"""
+// The one button for anything that takes time (save, approve, send, download ...), the same in both portals:
+// while it works a small spinner and the working text ("Saving…"), disabled so a second click does nothing; afterwards back to normal,
+// and a short error next to it if the work failed. onClick may return a Promise (the button tracks it); `busy` shows the parent's own
+// working state (a form's submit button). The same component as in the HR assistant (rag-query-frontend/src/components/ActionButton.tsx).
+function actionErrorText(error) {
+  const text = String((error && error.message) || error || "").replace(/\s+/g, " ").trim();
+  if (!text) return "Something went wrong. Please try again.";
+  return text.length > 160 ? text.slice(0, 159) + "…" : text;
+}
+
+function ActionButton({ busyText, onClick, busy = false, disabled = false, className = "", type = "button", children, ...rest }) {
+  const [own, setOwn] = useState(false);
+  const [error, setError] = useState(null);
+  const running = useRef(false);
+  const working = own || busy;
+
+  async function press(event) {
+    if (!onClick || running.current || working) return;
+    running.current = true;
+    setOwn(true);
+    setError(null);
+    try {
+      await onClick(event);
+    } catch (problem) {
+      setError(actionErrorText(problem));
+    } finally {
+      running.current = false;
+      setOwn(false);
+    }
+  }
+
+  return (
+    <>
+      <button {...rest} type={type} className={["action-button", working ? "is-busy working" : "", className].filter(Boolean).join(" ")}
+              disabled={disabled || working} aria-busy={working || undefined} onClick={onClick ? press : undefined}>
+        {working ? <><span className="action-spinner" aria-hidden="true" />{busyText}</> : children}
+      </button>
+      {error && !working && <span className="action-error" role="alert">{error}</span>}
+    </>
+  );
+}
+
 const THEME_CHOICES = [
   ["system", "Default", "Follow your device's light or dark setting"],
   ["light", "Light", "Always light"],

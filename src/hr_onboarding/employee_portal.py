@@ -3411,9 +3411,9 @@ function CropDialog({ file, title, ratios, onCancel, onApply, onSkip }) {
         <div className="modal-foot">
           <button type="button" className="btn btn-ghost first" onClick={onSkip}>Use original</button>
           <button type="button" className="btn btn-ghost" onClick={onCancel}>Cancel</button>
-          <button type="button" className={"btn btn-primary" + (saving ? " loading" : "")} disabled={saving} onClick={apply}>
+          <ActionButton className="btn btn-primary" busy={saving} busyText="Saving…" onClick={apply}>
             <Icon name="check" size={16} />Apply crop
-          </button>
+          </ActionButton>
         </div>
       </div>
     </div>,
@@ -3835,9 +3835,9 @@ function SubmissionResult({ record, photo, onReset }) {
       </div>
 
       <div className="success-actions">
-        <button type="button" className="btn btn-primary" onClick={download}>
+        <ActionButton className="btn btn-primary" busyText="Downloading…" onClick={download}>
           <Icon name="download" size={16} />Download filled form
-        </button>
+        </ActionButton>
         {!EDIT_LINK && <button type="button" className="btn btn-ghost" onClick={onReset}>Start a new submission</button>}
       </div>
     </section>
@@ -4675,16 +4675,10 @@ function App() {
                         : "Upload your resume, Aadhaar (front & back), PAN and photo to fill your details automatically."}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    className={"btn btn-primary" + (extracting ? " loading" : "")}
-                    onClick={extract}
-                    disabled={(!extractReady && !files.resume) || extracting}
-                  >
-                    {extracting
-                      ? <><span className="spinner" />Extracting…</>
-                      : <><Icon name="sparkles" size={16} />Extract information</>}
-                  </button>
+                  <ActionButton className="btn btn-primary" busy={extracting} busyText="Extracting…" onClick={extract}
+                                disabled={!extractReady && !files.resume}>
+                    <Icon name="sparkles" size={16} />Extract information
+                  </ActionButton>
                 </div>
 
                 {extractMessage && <Alert type={extractMessage.type}>{extractMessage.text}</Alert>}
@@ -4956,13 +4950,9 @@ function App() {
               {submitError && <Alert type="error">{submitError}</Alert>}
 
               <div className="submit-bar">
-                <button
-                  type="submit"
-                  className={"btn btn-primary btn-lg" + (submitting ? " loading" : "")}
-                  disabled={submitting}
-                >
-                  {submitting ? <><span className="spinner" />Submitting…</> : "Submit onboarding"}
-                </button>
+                <ActionButton type="submit" className="btn btn-primary btn-lg" busy={submitting} busyText="Submitting…">
+                  Submit onboarding
+                </ActionButton>
                 <span className="submit-hint">{doneCount} of {required.length} required sections complete</span>
                 <button type="button" className="btn btn-ghost" onClick={() => goToStep(2)}>
                   ← Back to {STEPS[2].title}

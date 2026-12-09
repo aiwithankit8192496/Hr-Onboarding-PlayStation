@@ -141,6 +141,17 @@ class LocalStore:
         with open(path, newline="", encoding="utf-8") as file:
             return [row for row in csv.DictReader(file) if row["employee_id"] == employee_id]
 
+    def has_left(self, employee_id):
+        return False        # leavers are recorded in S3 only
+
+    def read_table(self, table, columns):
+        """Every row of one table (the work-details dropdowns and checks)."""
+        path = self.tables / f"{table}.csv"
+        if not path.is_file():
+            return []
+        with open(path, newline="", encoding="utf-8") as file:
+            return [{c: row.get(c) for c in columns} for row in csv.DictReader(file)]
+
     def write_rows(self, table, columns, employee_id, rows):
         path = self.tables / f"{table}.csv"
         kept = []
@@ -411,6 +422,33 @@ class S3Store:
             ExpiresIn=DOWNLOAD_URL_SECONDS,
         )
 
+    # The HR assistant keeps former employees in a SEPARATE bucket (LEFT_EMP_BUCKET, LEFT_EMP_PREFIX): one record per completed
+    # move under _audit/moves/<move id>__<employee id>.json, and _state/move.lock (which names the employee) while one is running.
+    def has_left(self, employee_id):
+        """Has this employee left, or is being moved right now? Off unless LEFT_EMP_CHECK=true. Raises if it cannot tell."""
+
+        if setting("LEFT_EMP_CHECK").lower() != "true":
+            return False
+
+        bucket = setting("LEFT_EMP_BUCKET")
+
+        if not bucket:
+            raise RuntimeError("LEFT_EMP_CHECK is on but LEFT_EMP_BUCKET is not set")
+
+        folder = normalize_prefix(setting("LEFT_EMP_PREFIX"))
+        wanted = str(employee_id).strip().upper()
+
+        for page in self._list(f"{folder}_audit/moves/", bucket):
+            if any(item["Key"].upper().endswith(f"__{wanted}.JSON") for item in page.get("Contents", [])):
+                return True
+
+        for page in self._list(f"{folder}_state/move.lock", bucket):
+            if page.get("Contents"):
+                lock = json.loads(self._get(f"{folder}_state/move.lock", bucket) or b"{}")
+                return str(lock.get("employee_id", "")).upper() == wanted
+
+        return False
+
     # <table>/<employee_id>.parquet: Athena reads every file under the table's prefix
     def _table_bucket(self, table):
         return self.restricted_bucket if table in RESTRICTED_TABLES else self.bucket
@@ -423,6 +461,25 @@ class S3Store:
 
         raw = self._get(self._table_key(table, employee_id), self._table_bucket(table))
         return pq.read_table(io.BytesIO(raw)).to_pylist() if raw else []
+
+    def read_table(self, table, columns):
+        """Every row of one table: every parquet file under its folder (the portal's own files and the rest of the HR data). Read only."""
+        import pyarrow.parquet as pq
+
+        folder = self._table_key(table, "x").rsplit("/", 1)[0] + "/"
+        bucket = self._table_bucket(table)
+        rows = []
+
+        for page in self._list(folder, bucket):
+            for item in page.get("Contents", []):
+                if item["Key"].endswith(".parquet"):
+                    raw = self._get(item["Key"], bucket)
+                    if raw:
+                        found = pq.read_table(io.BytesIO(raw))
+                        wanted = [c for c in columns if c in found.column_names]
+                        rows += found.select(wanted).to_pylist()
+
+        return rows
 
     def write_rows(self, table, columns, employee_id, rows):
         import pyarrow as pa

@@ -5,14 +5,18 @@ keep them in step with the record: called on every save, including HR's decision
 
 Not written, because the portal does not collect them: employee_compensation (what the
 employee drew before is not their CTC here), employment_details, leave_records, attendance.
-Columns the portal does not own (work_email, department, manager_id ...) are left as HR set
-them: a resave only overwrites the columns built below.
+Columns the portal does not own (work_email, work_location ...) are left as they are: a resave only overwrites the columns built
+below. Department, designation and manager_id ("Report to") are written when HR has set them in the portal (work_details.py).
 """
 
 import datetime
+import logging
 import re
 
 from hr_onboarding.storage import TABLE_SCHEMAS
+
+
+log = logging.getLogger(__name__)
 
 
 def iso_date(text):
@@ -35,6 +39,12 @@ def verification_status(checks):
     return "Verified" if statuses == {"match"} else "Pending"
 
 
+# Department, designation and manager_id ("Report to"): once HR's Work details box has a value for this
+# employee at all, it wins outright for all three, blanks included (a re-save must not undo a deliberate
+# clear). Only while HR has never used the box are these columns left as the employees row already has them.
+KEPT_WORK_COLUMNS = ("designation", "department", "manager_id")
+
+
 def build_rows(record):
     """{table: (rows, replace)}; `replace` means the rows are the employee's whole set."""
 
@@ -44,6 +54,8 @@ def build_rows(record):
     emergency = personal.get("emergency_contact", {})
     submitted = (record.get("submitted_at") or "")[:10]
 
+    work_details = record.get("work_details")
+    work = {k: work_details.get(k, "") for k in KEPT_WORK_COLUMNS} if work_details else {}
     tables = {
         "employees": ([{
             "employee_id": employee_id,
@@ -52,6 +64,7 @@ def build_rows(record):
             "employment_status": employment_status(record.get("application_status")),
             "date_of_birth": iso_date(personal.get("date_of_birth")),
             "gender": personal.get("gender", ""),
+            **work,                         # HR's work details win over what the form said
         }], False),
         "employee_sensitive_details": ([{
             "employee_id": employee_id,
@@ -115,8 +128,36 @@ def coerce(kind, value):
         return None
 
 
+def merged_row(table, existing, row, record):
+    """The row to write: what is there, overwritten by what the record says, except the work columns that
+    are already filled and that HR has never used the Work details box to set (a re-save must not put the
+    form's original designation back). Once the box has been used, its values win outright, blanks included."""
+
+    merged = {**existing, **row}
+
+    if table == "employees" and not record.get("work_details"):
+        for column in KEPT_WORK_COLUMNS:
+            if existing.get(column) not in (None, ""):
+                merged[column] = existing[column]
+
+    return merged
+
+
 def sync_tables(store, record):
-    """Write the record's rows into every table it has data for."""
+    """Write the record's rows into every table it has data for.
+
+    Nothing is written for somebody the HR assistant has moved to the left employees (LEFT_EMP_CHECK=true): a resave must
+    not bring them back. The application record itself is not touched. If that cannot be checked, nothing is written either."""
+
+    try:
+        gone = store.has_left(record["employee_id"])
+    except Exception as error:                     # the id and the kind of error only
+        log.warning("HR tables not written for %s: could not check the left employees (%s)", record["employee_id"], type(error).__name__)
+        return
+
+    if gone:
+        log.warning("HR tables not written for %s: marked as left", record["employee_id"])
+        return
 
     for table, (rows, replace) in build_rows(record).items():
         schema = TABLE_SCHEMAS[table]
@@ -126,7 +167,7 @@ def sync_tables(store, record):
         )
 
         final = [
-            {name: coerce(kind, {**existing, **row}.get(name)) for name, kind in schema}
+            {name: coerce(kind, merged_row(table, existing, row, record).get(name)) for name, kind in schema}
             for row in rows
         ]
         store.write_rows(table, columns, record["employee_id"], final)
