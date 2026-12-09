@@ -14,10 +14,12 @@ import tempfile
 import unittest
 from unittest import mock
 
+import boto3
 from py_mini_racer import MiniRacer
 
 from hr_onboarding import assets
 from hr_onboarding import security_headers
+from hr_onboarding import storage
 from test_dynamo_store import DOCS, ENV, REGION, AwsTestCase, HR_USERS, HR_SECRET
 
 BUCKET_ORIGIN = f"https://{DOCS}.s3.{REGION}.amazonaws.com"
@@ -179,7 +181,7 @@ class ServerHeaderTests(AwsTestCase):
         super().setUp()
         from starlette.testclient import TestClient
 
-        patch = mock.patch.dict(os.environ, {"HR_USERS": json.dumps(HR_USERS), "SESSION_SECRET": HR_SECRET})
+        patch = mock.patch.dict(os.environ, {"HR_USERS": json.dumps(HR_USERS), "SESSION_SECRET": HR_SECRET, "HR_ORIGIN_CHECK": "off"})
         patch.start()
         self.addCleanup(patch.stop)
         self.portal = TestClient(fresh("hr_onboarding.employee_portal", {}).app, base_url="https://testserver", follow_redirects=False)
@@ -244,6 +246,151 @@ class ServerHeaderTests(AwsTestCase):
     def test_the_pages_are_never_cached(self):
         self.assertEqual(self.portal.get("/").headers["cache-control"], "no-store")
         self.assertEqual(self.hr.get("/login").headers["cache-control"], "no-store")
+
+
+class AccessControlTests(AwsTestCase):
+    """HR_ORIGIN_SECRET (only a request carrying it may reach the HR portal - set by CloudFront as
+    a custom origin header), the optional HR_ALLOWED_IP extra, and ALLOWED_HOSTS (the app only
+    answers its own domain); and that none of this ever affects the employee portal."""
+
+    SECRET = "a-long-random-origin-secret"
+
+    def setUp(self):
+        super().setUp()
+        from starlette.testclient import TestClient
+
+        self.TestClient = TestClient
+        patch = mock.patch.dict(os.environ, {"HR_USERS": json.dumps(HR_USERS), "SESSION_SECRET": HR_SECRET})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def hr_client(self, **env):
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        client = self.TestClient(fresh("hr_onboarding.hr_portal", {}).app, base_url="https://testserver", follow_redirects=False)
+        self.addCleanup(sys.modules.pop, "hr_onboarding.hr_portal", None)
+        return client
+
+    def portal_client(self, **env):
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        client = self.TestClient(fresh("hr_onboarding.employee_portal", {}).app, base_url="https://testserver", follow_redirects=False)
+        self.addCleanup(sys.modules.pop, "hr_onboarding.employee_portal", None)
+        return client
+
+    @staticmethod
+    def from_ip(ip):
+        """Headers as the Lambda Web Adapter would send them for a request Lambda saw coming from `ip`."""
+        return {"x-amzn-request-context": json.dumps({"http": {"sourceIp": ip}})} if ip else {}
+
+    # a) the right secret gets in
+    def test_the_right_secret_opens_the_hr_page(self):
+        hr = self.hr_client(HR_ORIGIN_SECRET=self.SECRET)
+        reply = hr.get("/login", headers={"x-origin-verify": self.SECRET})
+        self.assertEqual(reply.status_code, 200)
+
+    # b) a wrong or missing secret gets 403
+    def test_a_wrong_secret_gets_403(self):
+        hr = self.hr_client(HR_ORIGIN_SECRET=self.SECRET)
+        reply = hr.get("/login", headers={"x-origin-verify": "not-the-secret"})
+        self.assertEqual(reply.status_code, 403)
+        self.assertIn("Access denied", reply.text)
+
+    def test_a_missing_secret_header_gets_403(self):
+        hr = self.hr_client(HR_ORIGIN_SECRET=self.SECRET)
+        self.assertEqual(hr.get("/login").status_code, 403)
+
+    # c) an empty HR_ORIGIN_SECRET blocks everyone, even with a header
+    def test_an_empty_origin_secret_blocks_everyone(self):
+        hr = self.hr_client(HR_ORIGIN_SECRET="")
+        reply = hr.get("/login", headers={"x-origin-verify": ""})
+        self.assertEqual(reply.status_code, 403)
+
+    # d) /health is open regardless
+    def test_health_is_never_blocked_so_the_lambda_adapters_own_readiness_check_still_works(self):
+        hr = self.hr_client(HR_ORIGIN_SECRET=self.SECRET)
+        self.assertEqual(hr.get("/health").status_code, 200)
+
+    def test_hr_origin_check_off_is_a_local_only_escape_hatch(self):
+        hr = self.hr_client(HR_ORIGIN_SECRET=self.SECRET, HR_ORIGIN_CHECK="off")
+        self.assertEqual(hr.get("/login").status_code, 200)
+
+    # e) the employee portal is open from any source
+    def test_the_employee_portal_opens_regardless_of_any_secret_or_ip(self):
+        portal = self.portal_client()
+        for headers in ({}, {"x-origin-verify": "whatever"}, self.from_ip("198.51.100.5")):
+            with self.subTest(headers):
+                self.assertEqual(portal.get("/", headers=headers).status_code, 200)
+
+    def test_the_employee_portal_has_no_origin_or_ip_check_to_misapply(self):
+        import hr_onboarding.employee_portal as ep
+        self.assertFalse(hasattr(ep, "HrOriginGuard"))
+        self.assertFalse(hasattr(ep, "HrIpGuard"))
+
+    # f) the 403 response and the logs hold no personal data (or the secret)
+    def test_the_403_page_and_the_block_log_hold_no_personal_data_or_secret(self):
+        hr = self.hr_client(HR_ORIGIN_SECRET=self.SECRET)
+        with self.assertLogs("hr", level="WARNING") as logs:
+            reply = hr.get("/login", headers={"x-origin-verify": "wrong"})
+        self.assertEqual(reply.status_code, 403)
+        self.assertNotIn("priya", reply.text)
+        self.assertNotIn(self.SECRET, reply.text)
+        line = logs.output[0]
+        self.assertIn("/login", line)
+        self.assertNotIn("priya", line)
+        self.assertNotIn(self.SECRET, line)
+        self.assertNotIn("wrong", line)
+        self.assertNotIn("Cookie", line)
+
+    # HR_ALLOWED_IP: an optional extra on top of the origin secret, off (no check at all) by default
+    def test_hr_allowed_ip_is_off_by_default_the_origin_secret_alone_is_enough(self):
+        hr = self.hr_client(HR_ORIGIN_SECRET=self.SECRET)
+        reply = hr.get("/login", headers={"x-origin-verify": self.SECRET, **self.from_ip("198.51.100.5")})
+        self.assertEqual(reply.status_code, 200)
+
+    def test_when_set_hr_allowed_ip_still_applies_on_top_of_the_origin_secret(self):
+        hr = self.hr_client(HR_ORIGIN_SECRET=self.SECRET, HR_ALLOWED_IP="203.0.113.10")
+        good_ip, bad_ip = self.from_ip("203.0.113.10"), self.from_ip("198.51.100.5")
+        secret = {"x-origin-verify": self.SECRET}
+        self.assertEqual(hr.get("/login", headers={**secret, **good_ip}).status_code, 200)
+        self.assertEqual(hr.get("/login", headers={**secret, **bad_ip}).status_code, 403)
+
+    def test_a_faked_x_forwarded_for_changes_nothing_for_the_ip_extra(self):
+        hr = self.hr_client(HR_ORIGIN_SECRET=self.SECRET, HR_ALLOWED_IP="203.0.113.10")
+        reply = hr.get("/login", headers={"x-origin-verify": self.SECRET, "X-Forwarded-For": "203.0.113.10"})
+        self.assertEqual(reply.status_code, 403)
+
+    # ALLOWED_HOSTS: blocks a wrong host and allows a right host
+    def test_allowed_hosts_blocks_a_wrong_host_and_allows_a_right_one(self):
+        hr = self.hr_client(HR_ORIGIN_SECRET=self.SECRET)
+        good = {"x-origin-verify": self.SECRET, "Host": "hr.example.com"}
+        with mock.patch.dict(os.environ, {"ALLOWED_HOSTS": "hr.example.com"}):
+            self.assertEqual(hr.get("/login", headers=good).status_code, 200)
+            self.assertEqual(hr.get("/login", headers={**good, "Host": "evil.example.com"}).status_code, 404)
+
+    def test_empty_allowed_hosts_checks_nothing(self):
+        portal = self.portal_client()
+        self.assertEqual(portal.get("/", headers={"Host": "anything.example.com"}).status_code, 200)
+
+    def test_allowed_hosts_never_blocks_health(self):
+        hr = self.hr_client(HR_ORIGIN_SECRET=self.SECRET)
+        with mock.patch.dict(os.environ, {"ALLOWED_HOSTS": "hr.example.com"}):
+            self.assertEqual(hr.get("/health", headers={"Host": "whatever-the-adapter-sends"}).status_code, 200)
+
+    def test_an_ssm_sourced_origin_secret_is_in_effect_before_hr_portal_reads_it(self):
+        """storage.check_config() (which calls load_ssm_settings()) runs at hr_portal.py's own
+        first executable line, long before the module-level HR_ORIGIN_SECRET read far below it -
+        so a secret delivered through SSM_PARAMETER_NAMES is already in os.environ by then."""
+
+        ssm = boto3.client("ssm", region_name=REGION)
+        ssm.put_parameter(Name="/hr-onboarding/hr/HR_ORIGIN_SECRET", Value=self.SECRET, Type="SecureString")
+
+        with mock.patch.object(storage, "_ssm_loaded", False):
+            hr = self.hr_client(SSM_PARAMETER_PREFIX="/hr-onboarding/hr/", SSM_PARAMETER_NAMES="HR_ORIGIN_SECRET")
+            self.assertEqual(sys.modules["hr_onboarding.hr_portal"].HR_ORIGIN_SECRET, self.SECRET)
+            self.assertEqual(hr.get("/login", headers={"x-origin-verify": self.SECRET}).status_code, 200)
 
 
 if __name__ == "__main__":

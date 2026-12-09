@@ -269,7 +269,7 @@ class PortalFlagTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         for patcher in (
-            mock.patch.dict(os.environ, {"STORAGE_BACKEND": "local"}),
+            mock.patch.dict(os.environ, {"STORAGE_BACKEND": "local", "HR_ORIGIN_CHECK": "off"}),
             mock.patch.object(storage, "BASE_DIR", Path(folder.name)),
             mock.patch.object(storage, "_store", None),
         ):

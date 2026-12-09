@@ -697,6 +697,14 @@ Secrets are **SecureString** values encrypted with your KMS key. The app reads t
 | `/hr-onboarding/portal/GEMINI_API_KEY` | portal | The Gemini key |
 | `/hr-onboarding/hr/HR_USERS` | HR | A **JSON map** of HR login name → `{"hash": password hash, "totp": authenticator secret}`, for example `{"priya": {"hash": "scrypt$...", "totp": "JBSWY3DP..."}}`: one person, one login, one phone. Made by the script below; it never holds a password. **A SecureString, so the authenticator secrets are encrypted with the KMS key.** A standard SSM parameter holds 4 KB, which is about 12 users with this layout |
 | `/hr-onboarding/hr/SESSION_SECRET` | HR | A random secret (32 or more characters) that signs the HR sign-in cookie |
+| `/hr-onboarding/hr/HR_ORIGIN_SECRET` | HR | A long random string. CloudFront attaches it as the `x-origin-verify` custom origin header (Step 18f); the app refuses any request without a match. Generate one the same way as `SESSION_SECRET` (for example `python -c "import secrets; print(secrets.token_urlsafe(32))"`) |
+
+**No new IAM permission is needed for `HR_ORIGIN_SECRET`.** The `hr-onboarding-hr-role`'s existing "Secrets" statement (Step 15b) already covers it, because the resource is a prefix wildcard, not a list of specific parameter names:
+```json
+{"Sid": "Secrets", "Effect": "Allow", "Action": ["ssm:GetParameter", "ssm:GetParameters"],
+ "Resource": "arn:aws:ssm:<REGION>:<ACCOUNT_ID>:parameter/hr-onboarding/hr/*"}
+```
+`/hr-onboarding/hr/HR_ORIGIN_SECRET` falls under that same `hr-onboarding/hr/*` path, alongside `HR_USERS` and `SESSION_SECRET`, so this one statement already grants `ssm:GetParameter`/`ssm:GetParameters` on it. Decryption uses the same KMS key permission the role already has (the "Key" statement, same step). Nothing to add or re-apply.
 
 - **Make or change the users on your own computer** (nothing is sent anywhere). Each HR person gets their own **login name** (letters, digits, dot, dash, underscore: a login name such as `priya` or `hr.rahul`, **not** their full name or e-mail address, because the name is written to the log) and their own **authenticator app** (Google Authenticator, Microsoft Authenticator, Authy, 1Password, or any TOTP app):
   ```
@@ -733,7 +741,7 @@ aws lambda create-function --function-name hr-onboarding-portal \
   --logging-config LogFormat=Text,LogGroup=/aws/lambda/hr-onboarding-portal \
   --environment 'Variables={STORAGE_BACKEND=dynamodb_s3,PORT=8000,AWS_REGION=<REGION>,S3_BUCKET=igtl-hr-analytics-ayush-2026,S3_DOCUMENTS_BUCKET=igtpl-hr-onboarding-docs-2026,S3_RESTRICTED_BUCKET=igtpl-hr-onboarding-restricted-2026,S3_PREFIX=onboarding/,DDB_APPLICATIONS_TABLE=hr-onboarding-applications,DDB_FORMS_TABLE=hr-onboarding-forms,DDB_COUNTERS_TABLE=hr-onboarding-counters,SSM_PARAMETER_PREFIX=/hr-onboarding/portal/,SSM_PARAMETER_NAMES=GEMINI_API_KEY,LOG_LEVEL=INFO}'
 ```
-**17b. The HR portal**: the same, with `--function-name hr-onboarding-hr`, `--role .../hr-onboarding-hr-role`, `--image-config '{"Command":["python","-m","hr_onboarding.hr_portal"]}'`, log group `/aws/lambda/hr-onboarding-hr`, and these variables: `PORT=8001`, `SSM_PARAMETER_PREFIX=/hr-onboarding/hr/`, `SSM_PARAMETER_NAMES=HR_USERS,SESSION_SECRET`, `ONBOARDING_URL=https://<ONBOARDING_DOMAIN>` (and the same bucket, table and `S3_PREFIX` variables).
+**17b. The HR portal**: the same, with `--function-name hr-onboarding-hr`, `--role .../hr-onboarding-hr-role`, `--image-config '{"Command":["python","-m","hr_onboarding.hr_portal"]}'`, log group `/aws/lambda/hr-onboarding-hr`, and these variables: `PORT=8001`, `SSM_PARAMETER_PREFIX=/hr-onboarding/hr/`, `SSM_PARAMETER_NAMES=HR_USERS,SESSION_SECRET,HR_ORIGIN_SECRET`, `ONBOARDING_URL=https://<ONBOARDING_DOMAIN>` (and the same bucket, table and `S3_PREFIX` variables).
 
 Notes:
 - **`AWS_REGION`** is also set by Lambda itself; setting it is harmless. **`S3_KMS_KEY_ID` is not set** (the buckets use SSE-S3). **`SHARED_TABLE_PREFIX` is not set** (empty = the top-level `employees/` and `employee_education/` folders the live Athena tables expect).
@@ -786,6 +794,7 @@ aws lambda add-permission --function-name hr-onboarding-portal --statement-id Al
 
 **18f. The HR distribution**: the same as 18d with these differences:
 - Origin is the **HR** function's URL; alternate domain `<HR_DOMAIN>`; **Function association: Viewer request = `hr-office-and-night`**.
+- **Origin custom header (the app's own second check, on top of OAC and the office IP allow-list above):** on this same origin's settings page, where OAC is chosen, scroll to **Add custom header** and add one: name `x-origin-verify`, value a long random secret (the same value you also put in the `hr-onboarding-hr` function's `HR_ORIGIN_SECRET` setting, Step 16). CloudFront attaches this header to every request it sends to the origin; a caller who reaches the Function URL some other way has no way to set it. **The app refuses to start answering real requests without a matching secret present** (hr_portal.py's `HrOriginGuard`, on by default): if you ever rotate this value, update it in both places at the same time, or HR will see "Access denied" until they match again.
 - **IPv6 off** (Settings → IPv6), because the office allow-list is IPv4.
 - Run 18e for the HR function with `<HR_DIST_ID>`.
 - **How the HR sign-in works through CloudFront:** the portal shows its own **sign-in form** (`/login`). A correct password sets one cookie (HttpOnly, Secure, SameSite=Strict, 8 hours, signed). CloudFront forwards cookies (the origin request policy above) and passes `Set-Cookie` back. The `Authorization` header is **not** used (CloudFront's origin access control replaces it with its own signature, which is why the earlier HTTP-Basic login could not work here).

@@ -45,7 +45,7 @@ from hr_onboarding import jsonlog
 from hr_onboarding import policies
 from hr_onboarding import theme
 from hr_onboarding import storage
-from hr_onboarding.security_headers import SecurityHeaders
+from hr_onboarding.security_headers import AllowedHosts, SecurityHeaders
 
 
 # ==========================================================
@@ -5015,7 +5015,8 @@ app = Starlette(
         Route("/api/submit", submit, methods=["POST"]),
     ],
     # The page is a few hundred KB of HTML/JSX; gzip cuts the transfer several-fold
-    middleware=[Middleware(SecurityHeaders, portal="onboarding"), Middleware(GZipMiddleware, minimum_size=1024)],
+    middleware=[Middleware(SecurityHeaders, portal="onboarding"), Middleware(AllowedHosts),
+                Middleware(GZipMiddleware, minimum_size=1024)],
 )
 
 

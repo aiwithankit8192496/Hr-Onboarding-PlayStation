@@ -689,7 +689,7 @@ class HrPortalTests(AwsTestCase):
         super().setUp()
         from starlette.testclient import TestClient
 
-        login = {"HR_USERS": json.dumps(HR_USERS), "SESSION_SECRET": HR_SECRET}
+        login = {"HR_USERS": json.dumps(HR_USERS), "SESSION_SECRET": HR_SECRET, "HR_ORIGIN_CHECK": "off"}
         patcher = mock.patch.dict(os.environ, login)
         patcher.start()
         self.addCleanup(patcher.stop)

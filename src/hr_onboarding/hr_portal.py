@@ -15,6 +15,7 @@ Then open http://localhost:8001
 """
 
 import datetime
+import hmac
 import http.cookies
 import json
 import logging
@@ -39,7 +40,7 @@ from hr_onboarding import jsonlog
 from hr_onboarding import storage
 from hr_onboarding import theme
 from hr_onboarding import work_details
-from hr_onboarding.security_headers import SecurityHeaders
+from hr_onboarding.security_headers import AllowedHosts, SecurityHeaders
 
 jsonlog.setup()  # JSON log lines with the level and the employee ID only, never personal details
 log = logging.getLogger("hr")
@@ -2424,6 +2425,93 @@ DUMMY_TOTP = hr_login.generate_totp_secret()
 
 OPEN_PATHS = ("/health", "/login")
 
+# Only a request carrying this exact secret may reach the HR portal. CloudFront adds it as a
+# custom header on the origin request (console: the HR distribution's origin settings, "Add
+# custom header"; see docs/AWS_SETUP_GUIDE.md Step 18f) - a browser calling the Function URL or
+# CloudFront directly has no way to set it. On by default: HR_ORIGIN_CHECK=off is a local-only
+# escape hatch for development, never meant to be set on AWS.
+HR_ORIGIN_SECRET = os.environ.get("HR_ORIGIN_SECRET", "")
+HR_ORIGIN_CHECK_OFF = os.environ.get("HR_ORIGIN_CHECK", "").strip().lower() == "off"
+ORIGIN_HEADER = b"x-origin-verify"
+
+# Optional extra, on top of the origin secret above: when HR_ALLOWED_IP is set, only that IP may
+# in; empty (the default) runs no check at all. Most deployments should rely on the origin secret
+# alone - behind CloudFront, requestContext.http.sourceIp is CloudFront's own IP, not the
+# visitor's, so this is only meaningful if the Function URL can also be reached some other way.
+HR_ALLOWED_IP = os.environ.get("HR_ALLOWED_IP", "").strip()
+
+BLOCKED_HTML = (
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    "<meta name=\"robots\" content=\"noindex\"><title>Access denied</title></head>"
+    "<body style=\"font:16px/1.5 system-ui,sans-serif;display:flex;align-items:center;"
+    "justify-content:center;height:100vh;margin:0;background:#f5f6f8;color:#1a1d23\">"
+    "<main style=\"max-width:420px;text-align:center\"><h1 style=\"margin:0 0 8px;font-size:20px\">"
+    "Access denied</h1><p style=\"margin:0;color:#5b6270\">This page is not available from your network.</p>"
+    "</main></body></html>"
+)
+
+
+async def deny(scope, receive, send):
+    response = Response(BLOCKED_HTML, status_code=403, media_type="text/html", headers={"Cache-Control": "no-store"})
+    await response(scope, receive, send)
+
+
+class HrOriginGuard:
+    """The very first check on every HR request: it must carry x-origin-verify equal to
+    HR_ORIGIN_SECRET. /health is exempt (the Lambda Web Adapter calls it directly on localhost to
+    see if the function is ready, not through CloudFront, so it never carries the header and must
+    never be blocked)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and not HR_ORIGIN_CHECK_OFF and scope["path"] != "/health":
+            sent = dict(scope.get("headers") or []).get(ORIGIN_HEADER, b"").decode(errors="replace")
+
+            if not HR_ORIGIN_SECRET or not hmac.compare_digest(sent, HR_ORIGIN_SECRET):
+                log.warning("HR portal blocked: path=%s", scope["path"])
+                return await deny(scope, receive, send)
+
+        await self.app(scope, receive, send)
+
+
+def real_source_ip(scope):
+    """The IP Lambda itself saw making the request (requestContext.http.sourceIp), or None off
+    Lambda or if it is missing. The Lambda Web Adapter forwards the original event's request
+    context in the x-amzn-request-context header as JSON, and (unlike X-Forwarded-For) a visitor
+    cannot set this header themselves: Lambda's own adapter overwrites any copy they send."""
+
+    headers = dict(scope.get("headers") or [])
+    raw = headers.get(b"x-amzn-request-context")
+
+    if not raw:
+        return None
+
+    try:
+        return json.loads(raw).get("http", {}).get("sourceIp") or None
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+class HrIpGuard:
+    """Optional extra: only runs when HR_ALLOWED_IP is set (see above); does nothing at all when
+    it is empty. /health is exempt, same reason as HrOriginGuard."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and HR_ALLOWED_IP and scope["path"] != "/health":
+            ip = real_source_ip(scope)
+
+            if ip != HR_ALLOWED_IP:
+                log.warning("HR portal blocked: ip=%s", ip or "unknown")
+                return await deny(scope, receive, send)
+
+        await self.app(scope, receive, send)
+
 
 class SessionAuth:
     """Everything except /health, /login and /assets/ needs the signed session cookie from a successful sign-in.
@@ -2627,7 +2715,8 @@ app = Starlette(
         Route("/api/employees/{employee_id}/work-details", save_work_details, methods=["POST"]),
         Route("/api/work-details/options", work_details_options),
     ],
-    middleware=[Middleware(SecurityHeaders, portal="hr"), Middleware(SessionAuth), Middleware(GZipMiddleware, minimum_size=1024)],
+    middleware=[Middleware(SecurityHeaders, portal="hr"), Middleware(AllowedHosts), Middleware(HrOriginGuard),
+                Middleware(HrIpGuard), Middleware(SessionAuth), Middleware(GZipMiddleware, minimum_size=1024)],
 )
 
 
