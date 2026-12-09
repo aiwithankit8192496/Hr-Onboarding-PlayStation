@@ -38,6 +38,7 @@ from hr_onboarding import hr_login
 from hr_onboarding import jsonlog
 from hr_onboarding import storage
 from hr_onboarding import theme
+from hr_onboarding import work_details
 from hr_onboarding.security_headers import SecurityHeaders
 
 jsonlog.setup()  # JSON log lines with the level and the employee ID only, never personal details
@@ -296,6 +297,15 @@ async def update_status(request: Request):
     if status not in HR_DECISIONS:
         return JSONResponse({"error": "Invalid status."}, status_code=400)
 
+    # Work details sent with the decision (Approve with "Report to" set): checked first, saved with it.
+    details = body.get("work_details") if isinstance(body, dict) else None
+
+    if isinstance(details, dict):
+        wrong = work_details.problems(employee_id, details, work_details.directory(storage.get_store()))
+
+        if wrong:
+            return JSONResponse({"error": " ".join(wrong)}, status_code=400)
+
     if status == "Approved" and open_flags(record):
         return JSONResponse(
             {"error": "This application has open flags. Wait for the employee to send the changes back first."},
@@ -304,6 +314,10 @@ async def update_status(request: Request):
 
     record["application_status"] = status
     record["reviewed_at"] = datetime.datetime.now().isoformat()
+
+    if isinstance(details, dict):
+        work_details.apply(record, details)
+
     save_record(record)
     jsonlog.set_employee(employee_id)
     log.info("HR set the application to %s", status)  # Approved, Rejected or Pending
@@ -345,6 +359,40 @@ async def save_verification(request: Request):
     storage.get_store().put_json("submission", employee_id, record)
 
     return JSONResponse({"ok": True})
+
+
+async def work_details_options(request: Request):
+    """Departments, designation suggestions and the employees "Report to" can point at (id, name, designation)."""
+
+    return JSONResponse(work_details.options(storage.get_store()))
+
+
+async def save_work_details(request: Request):
+    """HR sets or changes department, designation and Report to for one employee (new or existing)."""
+
+    employee_id = request.path_params["employee_id"]
+    record = load_record(employee_id)
+
+    if record is None:
+        return not_found()
+
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        body = None
+
+    if not isinstance(body, dict) or set(body) - set(work_details.FIELDS):
+        return JSONResponse({"error": "Send department, designation and manager_id only."}, status_code=400)
+
+    wrong = work_details.problems(employee_id, body, work_details.directory(storage.get_store()))
+
+    if wrong:
+        return JSONResponse({"error": " ".join(wrong)}, status_code=400)
+
+    if work_details.apply(record, body):
+        save_record(record)                                  # also writes the employees row (hr_tables.sync_tables)
+
+    return JSONResponse(detail_payload(record))
 
 
 def open_flags(record):
@@ -699,6 +747,9 @@ a:hover { text-decoration: underline; }
 .alert { padding: 12px 14px; border-radius: 8px; margin-bottom: 14px; }
 .alert.error { background: var(--error-bg); color: var(--error); }
 .alert.success { background: var(--ok-bg); color: var(--ok); }
+.work-details { margin: 14px 0; }
+.wd-field { display: grid; gap: 4px; margin-top: 10px; font-size: 14px; font-weight: 600; }
+.wd-field select, .wd-field input { padding: 8px 10px; border: 1px solid var(--line, #d0d5dd); border-radius: 8px; font: inherit; font-weight: 400; background: var(--card, #fff); color: inherit; }
 .home { display: flex; align-items: center; justify-content: center; min-height: 52vh; }
 .home-logo { display: block; width: min(338px, 70%); height: auto; background: #fff; border-radius: 16px; padding: 14px 28px; box-shadow: 0 0 0 1px var(--line); }
 .empty-state { text-align: center; color: var(--muted); padding: 60px 20px; }
@@ -1166,7 +1217,7 @@ const CHECK_TEXT = { match: "✓ Matches", mismatch: "✕ Does not match", missi
 // HR's marks while reviewing: "verified" ticks are saved on the record, flag notes are drafts
 // until HR sends them back to the employee.
 const ReviewContext = React.createContext({
-  canFlag: false, verified: new Set(), drafts: {}, flagByKey: {},
+  canFlag: false, verified: new Set(), drafts: {}, flagByKey: {}, documents: [],
   toggleVerified() {}, setDraft() {}, removeDraft() {}, dismissAgentFlag: async () => null,
 });
 
@@ -1183,7 +1234,6 @@ function maskSensitive(text) {
 function aiChecksFor(key, checks) {
   const pick = (pattern) => checks.filter((item) => pattern.test(item.check));
   if (key === "bank.account_holder") return pick(/^Account holder/i);
-  if (key === "bank.current_address") return pick(/^Bank address/i);
   if (key.startsWith("payslip_")) return pick(/^Payslip/i);
   if (key === "relieving_letter") return pick(/^Relieving letter/i);
   if (key === "organisation") return pick(/^Relieving letter organisation/i);
@@ -1191,12 +1241,25 @@ function aiChecksFor(key, checks) {
   return [];
 }
 
-// A ready-made flag note for what the AI could not match
-function aiSuggestion(checks) {
+// The uploaded document a check's "document" value was actually read from, with its file name
+// (bank_details.flagging.document_of in the server): {label, key, type} or just {label} if not uploaded
+function documentFor(checkName, documents) {
+  const find = (key) => documents.find((doc) => doc.key === key);
+  if (checkName === "Account holder name") return find("bank_proof") || { label: "Bank Proof (Cheque / Passbook)" };
+  if (checkName.startsWith("Payslip")) return documents.find((doc) => doc.key.startsWith("payslip_")) || { label: "Payslip 1" };
+  return find("relieving_letter") || { label: "Relieving Letter" };
+}
+
+// A ready-made flag note for what the AI could not match: names the document (with its file name,
+// when uploaded) and, when a value was expected, where that expected value came from
+function aiSuggestion(checks, documents) {
   return maskSensitive(checks.filter((item) => item.status !== "match").map((item) => {
-    if (item.status === "mismatch") return `${item.check}: the document shows "${item.document}" but "${item.expected}" was expected.`;
-    if (item.document && !item.expected) return `${item.check}: the document shows "${item.document}" but nothing was entered in the form.`;
-    return `${item.check}: could not be found on the document.`;
+    const found = documentFor(item.check, documents);
+    const doc = found.type ? `${found.label} (${found.key}.${found.type})` : found.label;
+    const check = item.check[0].toLowerCase() + item.check.slice(1);
+    if (item.status === "mismatch") return `${doc}: ${check} shows "${item.document}" but "${item.expected}" was expected (from ${item.source}).`;
+    if (item.document && !item.expected) return `${doc}: ${check} shows "${item.document}" but nothing was entered for ${item.source}.`;
+    return `${doc}: ${check} could not be found on the document.`;
   }).join(" "));
 }
 
@@ -1229,7 +1292,7 @@ function AgentFlagRemoval({ itemKey, asking, setAsking }) {
       </label>
       {error && <div className="alert error" role="alert">{error}</div>}
       <div className="row">
-        <button type="button" className="btn neutral" disabled={busy} onClick={confirm}>Remove flag</button>
+        <ActionButton className="btn neutral" busy={busy} busyText="Removing…" onClick={confirm}>Remove flag</ActionButton>
         <button type="button" className="btn neutral" disabled={busy} onClick={() => { setAsking(false); setError(null); }}>Cancel</button>
       </div>
     </div>
@@ -1307,7 +1370,7 @@ function ReviewControls({ itemKey, label, suggestion }) {
 }
 
 function ReviewRow({ item, checks }) {
-  const { verified, drafts } = React.useContext(ReviewContext);
+  const { verified, drafts, documents } = React.useContext(ReviewContext);
   const state = drafts[item.key] ? "flagged" : verified.has(item.key) ? "verified" : "";
   const related = aiChecksFor(item.key, checks);
   const skipped = item.optional && item.empty;
@@ -1318,7 +1381,7 @@ function ReviewRow({ item, checks }) {
         <div className="info-value big">{item.node}</div>
         {item.hint && <span className="hint">{item.hint}</span>}
       </div>
-      {!skipped && <ReviewControls itemKey={item.key} label={item.label} suggestion={aiSuggestion(related)} />}
+      {!skipped && <ReviewControls itemKey={item.key} label={item.label} suggestion={aiSuggestion(related, documents)} />}
       {related.length > 0 && <div className="review-ai"><AiChecks checks={related} /></div>}
     </div>
   );
@@ -1501,8 +1564,80 @@ function DocViewer({ docs, activeKey, onActive, employeeId, statusOf, children }
 // Employee detail: the seven-step review
 // ---------------------------------------------------------------
 
-function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onDismissAgentFlag, onSaveVerification, updating, message }) {
+// Work details HR sets: department, designation and "Report to" (saved into the employee's row; the HR assistant reads them as they are).
+function WorkDetails({ employeeId, work, setWork, onSaved, updating }) {
+  const [options, setOptions] = useState(null);
+  const [error, setError] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(null);
+
+  useEffect(() => {
+    request("/api/work-details/options").then(setOptions).catch((e) => setError(e.message));
+  }, []);
+
+  const people = (options && options.employees) || [];
+  const others = people.filter((p) => p.employee_id !== employeeId);
+  const label = (p) => `${p.employee_id} — ${p.name}${p.designation ? " — " + p.designation : ""}`;
+  const current = people.find((p) => p.employee_id === work.manager_id);
+  const [managerText, setManagerText] = useState("");
+  useEffect(() => { if (current && !managerText) setManagerText(label(current)); }, [current]);
+
+  const pickManager = (text) => {
+    setManagerText(text);
+    const id = (text.trim().split(/[\s—-]+/)[0] || "").toUpperCase();
+    setWork({ ...work, manager_id: people.some((p) => p.employee_id === id) ? id : "" });
+  };
+
+  async function save() {
+    setSaving(true); setError(null); setSaved(null);
+    try {
+      const data = await request(`/api/employees/${encodeURIComponent(employeeId)}/work-details`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(work),
+      });
+      onSaved(data);
+      setSaved("Work details saved.");
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="card inner work-details">
+      <div className="sub" style={{ marginTop: 0 }}>💼 Work details</div>
+      <p className="caption">Set before approving, or change them later. "Report to" decides who sees this employee's track record in the HR assistant.</p>
+      <label className="wd-field">Department
+        <select value={work.department} onChange={(e) => setWork({ ...work, department: e.target.value })}>
+          <option value="">(not set)</option>
+          {((options && options.departments) || []).map((d) => <option key={d} value={d}>{d}</option>)}
+        </select>
+      </label>
+      <label className="wd-field">Designation
+        <input list="wd-designations" value={work.designation} maxLength={80} placeholder="e.g. AI Developer"
+               onChange={(e) => setWork({ ...work, designation: e.target.value })} />
+        <datalist id="wd-designations">{((options && options.designations) || []).map((d) => <option key={d} value={d} />)}</datalist>
+      </label>
+      <label className="wd-field">Report to
+        <input list="wd-managers" value={managerText} placeholder="Type a name, ID or designation" onChange={(e) => pickManager(e.target.value)} />
+        <datalist id="wd-managers">{others.map((p) => <option key={p.employee_id} value={label(p)} />)}</datalist>
+      </label>
+      {managerText && !work.manager_id && <p className="caption">Choose a person from the list.</p>}
+      <div className="actions" style={{ marginTop: 8 }}>
+        <ActionButton className="btn neutral" busy={saving} busyText="Saving…" disabled={updating} onClick={save}>Save work details</ActionButton>
+      </div>
+      {error && <div className="alert error" role="alert">{error}</div>}
+      {saved && <div className="alert success" role="status">{saved}</div>}
+    </div>
+  );
+}
+
+function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onDismissAgentFlag, onSaveVerification, onDetail, updating, message }) {
   const { record, documents } = detail;
+  const [work, setWork] = useState(() => {
+    const saved = record.work_details || {};
+    return { department: saved.department || "", designation: saved.designation || "", manager_id: saved.manager_id || "" };
+  });
 
   const [stepIndex, setStepIndex] = useState(0);
   const [activeDocs, setActiveDocs] = useState({});
@@ -1541,7 +1676,7 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onDismissAge
     if (!problem) removeDraft(key);
     return problem;
   };
-  const reviewContext = { canFlag: detail.can_flag, verified, drafts, flagByKey, toggleVerified, setDraft, removeDraft, dismissAgentFlag };
+  const reviewContext = { canFlag: detail.can_flag, verified, drafts, flagByKey, documents, toggleVerified, setDraft, removeDraft, dismissAgentFlag };
 
   // Ticks are saved on the record shortly after HR makes them, so a review can be continued later
   const firstRun = useRef(true);
@@ -1763,10 +1898,11 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onDismissAge
     if (openFlags.length) { setActionHint("Waiting for the employee to fix the flagged items before this can be approved."); return; }
     setActionHint(null);
     if (notChecked.length && !window.confirm(`${notChecked.length} item${notChecked.length === 1 ? " is" : "s are"} not ticked as matching yet. Approve anyway?`)) return;
-    onStatusChange("Approved");
+    // The work details filled in on this page go with the approval (checked by the server first).
+    return onStatusChange("Approved", work.department || work.designation || work.manager_id ? work : undefined);
   };
   const reject = () => {
-    if (window.confirm("Reject this application?")) onStatusChange("Rejected");
+    if (window.confirm("Reject this application?")) return onStatusChange("Rejected");
   };
 
   const percent = totals.total ? Math.round((totals.done / totals.total) * 100) : 0;
@@ -1823,7 +1959,7 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onDismissAge
                   <ReviewControls
                     itemKey={activeDoc.key}
                     label={activeDoc.label}
-                    suggestion={aiSuggestion(aiChecksFor(activeDoc.key, aiChecks))}
+                    suggestion={aiSuggestion(aiChecksFor(activeDoc.key, aiChecks), documents)}
                   />
                   <AiChecks checks={aiChecksFor(activeDoc.key, aiChecks)} />
                 </div>
@@ -1884,25 +2020,19 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onDismissAge
         </div>
       </div>
 
+      <WorkDetails employeeId={record.employee_id} work={work} setWork={setWork} onSaved={onDetail} updating={updating} />
+
       <div className="actions">
-        <button
-          type="button"
-          className={"btn send" + (updating ? " working" : "")}
-          disabled={updating}
-          onClick={sendFlags}
-        >⚑ Send back to employee{draftList.length ? ` (${draftList.length})` : ""}</button>
-        <button
-          type="button"
-          className={"btn approve" + (updating ? " working" : "")}
-          disabled={updating || record.application_status === "Approved"}
-          onClick={approve}
-        >✓ Approve</button>
-        <button type="button" className="btn reject" disabled={updating || record.application_status === "Rejected"} onClick={reject}>✕ Reject</button>
+        <ActionButton className="btn send" busyText="Sending…" disabled={updating} onClick={sendFlags}>
+          ⚑ Send back to employee{draftList.length ? ` (${draftList.length})` : ""}
+        </ActionButton>
+        <ActionButton className="btn approve" busyText="Approving…" disabled={updating || record.application_status === "Approved"} onClick={approve}>✓ Approve</ActionButton>
+        <ActionButton className="btn reject" busyText="Rejecting…" disabled={updating || record.application_status === "Rejected"} onClick={reject}>✕ Reject</ActionButton>
         {record.application_status !== "Pending" && (
-          <button type="button" className="btn neutral" disabled={updating} onClick={() => onStatusChange("Pending")}>⏸ Mark as Pending</button>
+          <ActionButton className="btn neutral" busyText="Saving…" disabled={updating} onClick={() => onStatusChange("Pending")}>⏸ Mark as Pending</ActionButton>
         )}
         {draftList.length > 0 && <button type="button" className="btn neutral" onClick={() => setDrafts({})}>Discard flags</button>}
-        <button type="button" className="btn neutral" onClick={downloadApplication}>⬇ Download Application</button>
+        <ActionButton className="btn neutral" busyText="Downloading…" onClick={downloadApplication}>⬇ Download Application</ActionButton>
       </div>
       {actionHint && <div className="alert error" role="alert">{actionHint}</div>}
 
@@ -2083,14 +2213,14 @@ function App() {
       .catch((error) => setDetailError(error.message));
   }, [selectedId]);
 
-  async function changeStatus(status) {
+  async function changeStatus(status, workDetails) {
     setUpdating(true);
     setMessage(null);
     try {
       const data = await request(`/api/employees/${encodeURIComponent(selectedId)}/status`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status }),
+        body: JSON.stringify(workDetails ? { status, work_details: workDetails } : { status }),
       });
       setDetail(data);
       setEmployees((current) => current.map((employee) =>
@@ -2174,9 +2304,9 @@ function App() {
         </div>
         <div className="hero-actions">
           <ThemeToggle onDark />
-          <button type="button" className="btn light" onClick={() => loadEmployees()} disabled={loading}>
+          <ActionButton className="btn light" busy={loading} busyText="Refreshing…" onClick={() => loadEmployees()}>
             ⟳ Refresh
-          </button>
+          </ActionButton>
           {AUTH_ON && <button type="button" className="btn light" onClick={signOut}>Sign out</button>}
         </div>
       </header>
@@ -2225,6 +2355,7 @@ function App() {
               key={`${detail.record.employee_id}:${detail.record.resubmitted_at || detail.record.submitted_at}`}
               detail={detail}
               onStatusChange={changeStatus}
+              onDetail={setDetail}
               onRequestChanges={requestChanges}
               onDismissAgentFlag={dismissAgentFlag}
               onSaveVerification={saveVerification}
@@ -2446,6 +2577,8 @@ document.getElementById("form").addEventListener("submit", async (event) => {
   const error = document.getElementById("error"), button = document.getElementById("go");
   error.textContent = "";
   button.disabled = true;
+  button.classList.add("action-button", "is-busy");
+  button.innerHTML = '<span class="action-spinner" aria-hidden="true"></span>Signing in…';
   try {
     const response = await postJson("/login", { user: document.getElementById("user").value, password: document.getElementById("password").value, code: document.getElementById("code").value });
     if (response.ok) { location.href = "/"; return; }
@@ -2455,6 +2588,8 @@ document.getElementById("form").addEventListener("submit", async (event) => {
     error.textContent = "Could not reach the server. Please try again.";
   }
   button.disabled = false;
+  button.classList.remove("is-busy");
+  button.textContent = "Sign in";
 });
 </script>
 </body>
@@ -2489,6 +2624,8 @@ app = Starlette(
         Route("/api/employees/{employee_id}/flags", request_changes, methods=["POST"]),
         Route("/api/employees/{employee_id}/flag-dismissals", dismiss_agent_flag, methods=["POST"]),
         Route("/api/employees/{employee_id}/verification", save_verification, methods=["POST"]),
+        Route("/api/employees/{employee_id}/work-details", save_work_details, methods=["POST"]),
+        Route("/api/work-details/options", work_details_options),
     ],
     middleware=[Middleware(SecurityHeaders, portal="hr"), Middleware(SessionAuth), Middleware(GZipMiddleware, minimum_size=1024)],
 )

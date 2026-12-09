@@ -2,7 +2,7 @@
 Bank details step of the onboarding portal: the employee uploads a bank proof
 (cancelled cheque or passbook photo), the last 6 months' payslips and the
 relieving letter. The AI model reads them to fill the bank details, and the details
-are cross-checked against the PAN/Aadhaar information (name, address, DOB, PAN).
+are cross-checked against the PAN/Aadhaar information (name, DOB, PAN).
 
 Used by employee_portal.py:
     extract_bank_documents()   /api/extract-bank: read documents + run checks
@@ -158,22 +158,6 @@ def same_text(first, second):
     return re.sub(r"\W", "", str(first)).upper() == re.sub(r"\W", "", str(second)).upper()
 
 
-def same_address(first, second):
-    """Same PIN code (when both have one) and at least half the words in common."""
-
-    pins = [set(re.findall(r"\b\d{6}\b", str(text or ""))) for text in (first, second)]
-
-    if all(pins) and not pins[0] & pins[1]:
-        return False
-
-    a, b = ({w for w in words(text) if len(w) > 2} for text in (first, second))
-
-    if not a or not b:
-        return None
-
-    return len(a & b) / min(len(a), len(b)) >= 0.5
-
-
 def check(label, found, expected, compare, source):
 
     if not str(found or "").strip() or not str(expected or "").strip():
@@ -194,11 +178,8 @@ def verify(bank, extracted, identity):
     name = identity.get("name")
     exact, company = same_text, same_company
 
-    address = lambda a, b: same_address(a, b) or same_address(a, identity.get("current_address"))
-
     return [
         check("Account holder name", bank.get("account_holder"), name, same_name, "PAN / Aadhaar name"),
-        check("Bank address", bank.get("current_address"), identity.get("permanent_address"), address, "Aadhaar address"),
         check("Payslip name", payslip.get("employee_name"), name, same_name, "PAN / Aadhaar name"),
         check("Payslip PAN", payslip.get("pan_number"), identity.get("pan_number"), exact, "PAN card"),
         check("Payslip date of birth", payslip.get("dob"), identity.get("dob"), exact, "PAN / Aadhaar DOB"),
@@ -208,7 +189,7 @@ def verify(bank, extracted, identity):
     ]
 
 
-# How each stored check is compared (the address check also looks at the current address, so it is kept as stored)
+# How each stored check is compared
 RECHECK = {
     "Account holder name": same_name, "Payslip name": same_name, "Relieving letter name": same_name,
     "Payslip PAN": same_text, "Payslip date of birth": same_text, "Last working day": same_text,
@@ -495,12 +476,12 @@ function BankDetails({ form, update, files, setFile, experienced }) {
           <div>
             <strong>Fetch &amp; verify with Intensity</strong>
             <p>{ready
-              ? "Reads the documents you uploaded, then checks name, address, DOB and PAN against your ID cards."
+              ? "Reads the documents you uploaded, then checks name, DOB and PAN against your ID cards."
               : "Upload a bank proof, payslips or relieving letter first."}</p>
           </div>
-          <button type="button" className={"btn btn-primary" + (reading ? " loading" : "")} disabled={!ready || reading} onClick={fetchDetails}>
-            {reading ? <><span className="spinner" />Reading documents…</> : <><Icon name="sparkles" size={16} />Fetch bank details</>}
-          </button>
+          <ActionButton className="btn btn-primary" busy={reading} busyText="Reading documents…" disabled={!ready} onClick={fetchDetails}>
+            <Icon name="sparkles" size={16} />Fetch bank details
+          </ActionButton>
         </div>
         {message && <Alert type={message.type}>{message.text}</Alert>}
         {checks && <BankChecks checks={checks} />}

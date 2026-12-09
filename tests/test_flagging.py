@@ -20,11 +20,10 @@ PAN_CHECK = {"check": "Payslip PAN", "status": "mismatch", "document": "EMCPK948
 
 
 def verification(**changes):
-    """The eight checks of a submission; every one matches unless changed."""
+    """The seven checks of a submission; every one matches unless changed."""
 
     base = {
         "Account holder name": ("ANKIT KUMAR", "Ankit Kumar", "PAN / Aadhaar name"),
-        "Bank address": ("Delhi 110044", "Delhi 110044", "Aadhaar address"),
         "Payslip name": ("Ankit Kumar", "Ankit Kumar", "PAN / Aadhaar name"),
         "Payslip PAN": ("EMCPK9480G", "EMCPK9480G", "PAN card"),
         "Payslip date of birth": ("13/12/1995", "13/12/1995", "PAN / Aadhaar DOB"),
@@ -74,6 +73,37 @@ class MaskingTests(unittest.TestCase):
                        "50100123456789", "no numbers here", "13/12/1995 and 110044", ""):
             self.assertEqual(engine.eval(f"maskSensitive({json.dumps(sample)})"), flagging.mask_sensitive(sample), sample)
 
+    def test_the_page_prefills_the_flag_box_exactly_like_the_server_note(self):
+        """hr_portal.py's aiSuggestion (JS, fills the Flag box) must read exactly like
+        flagging.describe (Python, the saved note) for the same check and documents."""
+
+        with mock.patch.dict(os.environ, {"STORAGE_BACKEND": "local"}):
+            sys.modules.pop("hr_onboarding.hr_portal", None)
+            page = importlib.import_module("hr_onboarding.hr_portal").PAGE
+            sys.modules.pop("hr_onboarding.hr_portal", None)
+        start = page.index("function maskSensitive")
+        source = page[start:page.index("\n}\n", page.index("function aiSuggestion", start)) + 3]
+        engine = MiniRacer()
+        engine.eval(source)
+
+        record = record_with([])
+        documents = [{"key": "payslip_1", "label": "Payslip 1", "type": "pdf"},
+                     {"key": "relieving_letter", "label": "Relieving Letter", "type": "pdf"}]
+        samples = [
+            {"check": "Last working day", "status": "mismatch", "document": "02/10/2026",
+             "expected": "01/10/2026", "source": "Employment period 'To'"},
+            {"check": "Payslip PAN", "status": "missing", "document": "",
+             "expected": "EMCPK9480G", "source": "PAN card"},
+            {"check": "Account holder name", "status": "mismatch", "document": "RAJ KUMAR",
+             "expected": "Ankit Kumar", "source": "PAN / Aadhaar name"},
+            {"check": "Last working day", "status": "missing", "document": "02/10/2026",
+             "expected": "", "source": "Employment period 'To'"},
+        ]
+        for item in samples:
+            python_note = flagging.mask_sensitive(flagging.describe(item, record))
+            js_note = engine.eval(f"aiSuggestion({json.dumps([item])}, {json.dumps(documents)})")
+            self.assertEqual(js_note, python_note, item["check"])
+
 
 class CleanComparisonTests(unittest.TestCase):
     """Spaces, case and legal endings never become flags; real differences still do."""
@@ -121,6 +151,46 @@ class CleanComparisonTests(unittest.TestCase):
 
         self.assertEqual(bank.recheck(stale)[0]["status"], "match")
         self.assertEqual(flagging.agent_drafts(record_with(stale)), [])
+
+
+class FlagNoteTests(unittest.TestCase):
+    """A flag note names the actual document (with its file name) and where the expected value came from."""
+
+    def test_a_mismatch_names_the_document_file_and_source(self):
+        checks = verification(**{"Last working day": ("02/10/2026", "01/10/2026", "Employment period 'To'")})
+
+        note = flagging.agent_drafts(record_with(checks))[0]["note"]
+
+        self.assertEqual(
+            note,
+            'Relieving Letter (relieving_letter.pdf): last working day shows "02/10/2026" '
+            'but "01/10/2026" was expected (from Employment period \'To\').',
+        )
+
+    def test_a_document_that_was_not_uploaded_is_named_without_a_file(self):
+        checks = verification(**{"Account holder name": ("RAJ KUMAR", "Ankit Kumar", "PAN / Aadhaar name")})
+
+        note = flagging.agent_drafts(record_with(checks))[0]["note"]
+
+        self.assertTrue(note.startswith("Bank Proof (Cheque / Passbook): account holder name shows"), note)
+
+    def test_nothing_found_on_the_document_still_names_it(self):
+        checks = verification(**{"Payslip PAN": ("", "EMCPK9480G", "PAN card")})
+
+        note = flagging.agent_drafts(record_with(checks))[0]["note"]
+
+        self.assertEqual(note, "Payslip 1 (payslip_1.pdf): payslip PAN could not be found on the document.")
+
+    def test_a_document_value_with_nothing_entered_names_where_it_was_expected(self):
+        checks = verification(**{"Last working day": ("02/10/2026", "", "Employment period 'To'")})
+
+        note = flagging.agent_drafts(record_with(checks))[0]["note"]
+
+        self.assertEqual(
+            note,
+            'Relieving Letter (relieving_letter.pdf): last working day shows "02/10/2026" '
+            "but nothing was entered for Employment period 'To'.",
+        )
 
 
 class AgentDraftTests(unittest.TestCase):

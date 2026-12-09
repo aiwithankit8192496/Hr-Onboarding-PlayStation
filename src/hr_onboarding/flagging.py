@@ -30,16 +30,20 @@ def mask_sensitive(text):
     return ACCOUNT.sub(lambda m: "X" * (len(m.group()) - 4) + m.group()[-4:], text)
 
 
+def payslip_key(record):
+    """Which uploaded payslip a "Payslip ..." check was read from (the first one, if any)."""
+
+    shown = record.get("documents") or {}
+    return next((f"payslip_{n}" for n in range(1, bank.PAYSLIP_COUNT + 1) if f"payslip_{n}" in shown), "payslip_1")
+
+
 def target(check_name, record):
     """The field or document of the review that a check belongs to: (key, label)."""
 
     if check_name == "Account holder name":
         return "bank.account_holder", "Account Holder"
-    if check_name == "Bank address":
-        return "bank.current_address", "Current Address (as per bank)"
     if check_name.startswith("Payslip"):
-        shown = (record.get("documents") or {})
-        key = next((f"payslip_{n}" for n in range(1, bank.PAYSLIP_COUNT + 1) if f"payslip_{n}" in shown), "payslip_1")
+        key = payslip_key(record)
         return key, bank.DOCUMENTS[key][0]
     if check_name == "Relieving letter organisation":
         return "organisation", "Organisation"
@@ -50,6 +54,21 @@ def target(check_name, record):
     return check_name, check_name
 
 
+def document_of(check_name, record):
+    """The uploaded document a check's "document" value was actually read from: (key, label).
+
+    Unlike target(), this never remaps to a form field: every check here comes from reading
+    the bank proof, a payslip or the relieving letter, and the note should name that document.
+    """
+
+    if check_name == "Account holder name":
+        return "bank_proof", bank.DOCUMENTS["bank_proof"][0]
+    if check_name.startswith("Payslip"):
+        key = payslip_key(record)
+        return key, bank.DOCUMENTS[key][0]
+    return "relieving_letter", bank.DOCUMENTS["relieving_letter"][0]
+
+
 def fingerprint(item):
     """The same finding (check and both values) always gives the same fingerprint."""
 
@@ -57,12 +76,20 @@ def fingerprint(item):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def describe(item):
+def describe(item, record):
+    """What is wrong, naming the actual document (with its file name, when uploaded) and, when a
+    value was expected, where that expected value came from (the form, PAN, Aadhaar, ...)."""
+
+    key, label = document_of(item["check"], record)
+    filename = (record.get("documents") or {}).get(key)
+    doc = f"{label} ({filename})" if filename else label
+    check = item["check"][0].lower() + item["check"][1:]
+
     if item["status"] == "mismatch":
-        return f'{item["check"]}: the document shows "{item["document"]}" but "{item["expected"]}" was expected.'
+        return f'{doc}: {check} shows "{item["document"]}" but "{item["expected"]}" was expected (from {item["source"]}).'
     if item["document"] and not item["expected"]:
-        return f'{item["check"]}: the document shows "{item["document"]}" but nothing was entered in the form.'
-    return f'{item["check"]}: could not be found on the document.'
+        return f'{doc}: {check} shows "{item["document"]}" but nothing was entered for {item["source"]}.'
+    return f'{doc}: {check} could not be found on the document.'
 
 
 def checks_of(record):
@@ -99,7 +126,7 @@ def agent_drafts(record):
         {
             "key": draft["key"],
             "label": draft["label"],
-            "note": mask_sensitive(" ".join(describe(item) for item in draft["items"])),
+            "note": mask_sensitive(" ".join(describe(item, record) for item in draft["items"])),
             "checks": [item["check"] for item in draft["items"]],
         }
         for draft in drafts.values()

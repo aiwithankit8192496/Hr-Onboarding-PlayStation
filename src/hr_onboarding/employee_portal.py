@@ -470,6 +470,13 @@ def extract_employee_information(pan_bytes, aadhaar_front_bytes, aadhaar_back_by
 PDFIUM_LOCK = threading.Lock()
 
 
+# ask_model (via shrink_image) downscales every image to this box anyway, so rendering a page any
+# larger than it just burns CPU inside PDFIUM_LOCK for no visible gain - and since it's the one lock
+# shared by every PDF render, that's time the bank step's two concurrent reads (payslip, relieving
+# letter) spend waiting on each other instead of on their own (otherwise parallel) model calls.
+RENDER_TARGET_PX = 1024
+
+
 def pdf_to_images(pdf_bytes, max_pages=2):
     """Render the first pages of a PDF as JPEG bytes (works for scanned certificates too)."""
 
@@ -480,7 +487,9 @@ def pdf_to_images(pdf_bytes, max_pages=2):
 
         try:
             for index in range(min(len(document), max_pages)):
-                image = document[index].render(scale=2).to_pil().convert("RGB")
+                page = document[index]
+                scale = min(2, RENDER_TARGET_PX / max(page.get_size()))
+                image = page.render(scale=scale).to_pil().convert("RGB")
                 buffer = io.BytesIO()
                 image.save(buffer, format="JPEG", quality=90)
                 images.append(buffer.getvalue())
