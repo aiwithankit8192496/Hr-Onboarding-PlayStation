@@ -501,10 +501,13 @@ class PortalTests(AwsTestCase):
 
         self.assertIsNone(self.counter_item())
         self.assertEqual(self.store.list_ids(), [])
-        # the next real application is still IGTPL001
+
         second = self.upload_urls()
         self.upload(second)
-        self.assertEqual(self.submit(second).json()["employee_id"], "IGTPL001")
+        reply = self.submit(second)
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertRegex(reply.json()["application_id"], r"^APP-[A-Z0-9]{10}$")
+        self.assertIsNone(self.counter_item())  # an employee ID is only ever claimed on Approve
 
     def test_asking_again_with_the_same_upload_id_keeps_the_same_place(self):
         first = self.upload_urls(["pan"])
@@ -527,22 +530,24 @@ class PortalTests(AwsTestCase):
 
         self.assertEqual(reply.status_code, 200, reply.text)
         record = reply.json()
-        self.assertEqual(record["employee_id"], "IGTPL001")
+        self.assertRegex(record["application_id"], r"^APP-[A-Z0-9]{10}$")
+        self.assertNotIn("employee_id", record)  # no real employee ID until HR approves
+        app_id = record["application_id"]
         self.assertEqual(record["documents"]["pan"], "pan.jpg")
-        self.assertEqual(self.store.get_json("submission", "IGTPL001")["application_status"], "New")
-        self.assertEqual(self.store.list_ids(), ["IGTPL001"])
+        self.assertEqual(self.store.get_json("submission", app_id)["application_status"], "New")
+        self.assertEqual(self.store.list_ids(), [app_id])
+        self.assertIsNone(self.counter_item())  # the counter is untouched until Approve
 
-        # every file was copied into the employee's own folder
+        # every file was copied into the application's own folder
         keys = self.docs_keys()
         for name in ("aadhaar_front.jpg", "aadhaar_back.jpg", "pan.jpg", "photo.jpg", "education_certificate.pdf"):
-            self.assertIn(f"onboarding/employees/IGTPL001/documents/{name}", keys)
+            self.assertIn(f"onboarding/employees/{app_id}/documents/{name}", keys)
 
-        # The HR tables follow the record: the shared bucket gets only its own two tables
+        # Not approved yet, so the HR tables (keyed by the real employee ID) are untouched
         shared = [item["Key"] for item in self.s3.list_objects_v2(Bucket=SHARED).get("Contents", [])]
-        self.assertIn("employees/IGTPL001.parquet", shared)
-        self.assertFalse([key for key in shared if "bank" in key or "sensitive" in key])
+        self.assertFalse(shared)
         restricted = [item["Key"] for item in self.s3.list_objects_v2(Bucket=RESTRICTED).get("Contents", [])]
-        self.assertIn("hr/employee_sensitive_details/IGTPL001.parquet", restricted)
+        self.assertFalse(restricted)
 
     def test_a_fresher_can_skip_the_experience_section_payslips_and_relieving_letter(self):
         session = self.upload_urls()
@@ -552,6 +557,29 @@ class PortalTests(AwsTestCase):
 
         self.assertEqual(reply.status_code, 200, reply.text)
         self.assertEqual(reply.json()["professional_details"]["total_experience"], 0)
+
+    def test_a_fresher_does_not_need_senior_references_either(self):
+        session = self.upload_urls()
+        self.upload(session)
+        data = self.form_data()
+        data.update({key: "" for key in self.portal.REFERENCE_FIELDS})
+        fields = {"data": json.dumps(data), "direct": "1", "uploaded": json.dumps(self.keys()), "upload_id": session["upload_id"]}
+
+        reply = self.client.post("/api/submit", data=fields)
+
+        self.assertEqual(reply.status_code, 200, reply.text)
+
+    def test_someone_with_experience_still_needs_senior_references(self):
+        session = self.upload_urls()
+        self.upload(session)
+        data = self.form_data(experienced=True)
+        data.update({key: "" for key in self.portal.REFERENCE_FIELDS})
+        fields = {"data": json.dumps(data), "direct": "1", "uploaded": json.dumps(self.keys()), "upload_id": session["upload_id"]}
+
+        reply = self.client.post("/api/submit", data=fields)
+
+        self.assertEqual(reply.status_code, 400)
+        self.assertIn("Senior 1 Name", reply.json()["error"])
 
     def test_someone_with_experience_must_upload_payslips_and_name_what_is_missing(self):
         session = self.upload_urls()
@@ -607,9 +635,8 @@ class PortalTests(AwsTestCase):
 
         self.assertEqual(reply.status_code, 400)
         self.assertIn("was not received", reply.json()["error"])
-        self.assertIsNone(self.counter_item())  # validation failed before any ID was claimed
+        self.assertIsNone(self.counter_item())  # validation failed before anything was claimed
         self.assertEqual(self.store.list_ids(), [])
-        self.assertEqual(self.docs_keys().count("onboarding/employees/IGTPL001/documents/pan.jpg"), 0)
 
         # the page asks for fresh links with the same upload id, sends the missing file, submits again
         again = self.upload_urls(upload_id=session["upload_id"])
@@ -617,7 +644,8 @@ class PortalTests(AwsTestCase):
         retry = self.submit(again)
 
         self.assertEqual(retry.status_code, 200, retry.text)
-        self.assertEqual(retry.json()["employee_id"], "IGTPL001")  # the first ID ever claimed
+        self.assertRegex(retry.json()["application_id"], r"^APP-[A-Z0-9]{10}$")
+        self.assertIsNone(self.counter_item())  # still untouched: no real employee ID until Approve
 
     def test_a_form_error_also_claims_no_id(self):
         session = self.upload_urls()
@@ -646,7 +674,7 @@ class PortalTests(AwsTestCase):
 
         retry = self.submit(session)
         self.assertEqual(retry.status_code, 200, retry.text)
-        self.assertEqual(self.store.list_ids(), [retry.json()["employee_id"]])  # the failed attempt's number is simply skipped
+        self.assertEqual(self.store.list_ids(), [retry.json()["application_id"]])
 
     def test_submit_refuses_a_malformed_upload_id(self):
         session = self.upload_urls()
@@ -669,13 +697,15 @@ class PortalTests(AwsTestCase):
         self.assertIn("JPG/JPEG", reply.json()["error"])
         self.assertIsNone(self.counter_item())
 
-    def test_two_submissions_get_two_ids(self):
+    def test_two_submissions_get_two_application_references(self):
         ids = []
         for _ in range(2):
             session = self.upload_urls()
             self.upload(session)
-            ids.append(self.submit(session).json()["employee_id"])
-        self.assertEqual(ids, ["IGTPL001", "IGTPL002"])
+            ids.append(self.submit(session).json()["application_id"])
+        self.assertEqual(len(set(ids)), 2)
+        for app_id in ids:
+            self.assertRegex(app_id, r"^APP-[A-Z0-9]{10}$")
 
     def test_the_page_script_knows_direct_upload_is_on(self):
         # the compiled script is a file of its own; the deployment's value is put in when it is served
@@ -722,6 +752,154 @@ class HrPortalTests(AwsTestCase):
         if code == "auto":
             code = self.next_code(user) if user in TOTP else ""
         return self.client.post("/login", json={"user": user, "password": password, "code": code})
+
+    def test_approving_claims_the_real_id_and_moves_everything_onto_it(self):
+        """End to end: a submission still under its application reference, approved with a custom
+        Employee ID - the data (record, form, document) and the HR tables all land on the real ID,
+        and nothing is left at the old key."""
+
+        app_id = "APP-TESTFLOW01"
+        self.store.claim_application(app_id)
+        self.store.put_json("submission", app_id, {
+            "application_id": app_id, "application_status": "New", "access_token": "tok2",
+            "personal_information": {"name": "New Hire"}, "policies": {"designation": "AI Engineer"},
+        })
+        self.store.put_json("form", app_id, {"name": "New Hire"})
+        self.s3.put_object(
+            Bucket=DOCS, Key=f"onboarding/employees/{app_id}/documents/pan.jpg", Body=JPEG,
+            ContentType="image/jpeg", ServerSideEncryption="AES256",
+        )
+
+        self.sign_in()
+        reply = self.client.post(f"/api/employees/{app_id}/status", json={
+            "status": "Approved",
+            "work_details": {"employee_id": "IGTPL500", "department": "Data & AI", "designation": "AI Engineer", "manager_id": ""},
+        })
+
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json()["record"]["employee_id"], "IGTPL500")
+
+        # The old key becomes a small forwarding marker (no personal data): the form and documents
+        # are retired, but the submission is not hard-deleted, so the employee's private link still works.
+        tombstone = self.store.get_json("submission", app_id)
+        self.assertEqual(tombstone.get("moved_to"), "IGTPL500")
+        self.assertNotIn("personal_information", tombstone)
+        self.assertIsNone(self.store.get_json("form", app_id))
+
+        moved = self.store.get_json("submission", "IGTPL500")
+        self.assertEqual(moved["application_status"], "Approved")
+        self.assertEqual(moved["application_id"], app_id)  # kept for traceability
+        self.assertIsNotNone(self.store.get_json("form", "IGTPL500"))
+        keys = self.docs_keys()
+        self.assertIn("onboarding/employees/IGTPL500/documents/pan.jpg", keys)
+        self.assertNotIn(f"onboarding/employees/{app_id}/documents/pan.jpg", keys)
+
+        # The HR tables (keyed by the real ID) are now written - the shared bucket's own table, and
+        # the restricted bucket's (employee_sensitive_details, employee_bank_details)
+        shared = [item["Key"] for item in self.s3.list_objects_v2(Bucket=SHARED).get("Contents", [])]
+        self.assertIn("employees/IGTPL500.parquet", shared)
+        restricted = [item["Key"] for item in self.s3.list_objects_v2(Bucket=RESTRICTED).get("Contents", [])]
+        self.assertIn("hr/employee_sensitive_details/IGTPL500.parquet", restricted)
+        self.assertFalse([key for key in shared + restricted if app_id in key])  # nothing orphaned at the old key
+
+        # The employee's own private link (built with the old reference) still opens the application
+        sys.modules.pop("hr_onboarding.employee_portal", None)
+        employee_portal = importlib.import_module("hr_onboarding.employee_portal")
+        self.addCleanup(sys.modules.pop, "hr_onboarding.employee_portal", None)
+        resolved = employee_portal.load_application(app_id, "tok2")
+        self.assertEqual(resolved["employee_id"], "IGTPL500")
+
+    def test_approving_without_an_employee_id_is_refused(self):
+        app_id = "APP-TESTFLOW02"
+        self.store.claim_application(app_id)
+        self.store.put_json("submission", app_id, {
+            "application_id": app_id, "application_status": "New", "access_token": "tok3",
+            "personal_information": {"name": "New Hire"},
+        })
+
+        self.sign_in()
+        reply = self.client.post(f"/api/employees/{app_id}/status", json={"status": "Approved"})
+
+        self.assertEqual(reply.status_code, 400)
+        self.assertIn("Assign an Employee ID", reply.json()["error"])
+        self.assertIsNone(self.store.get_json("submission", "IGTPL501"))
+
+    def test_update_applies_an_employee_id_right_away_even_while_pending(self):
+        app_id = "APP-TESTFLOW03"
+        self.store.claim_application(app_id)
+        self.store.put_json("submission", app_id, {
+            "application_id": app_id, "application_status": "New", "access_token": "tok4",
+            "personal_information": {"name": "New Hire"},
+        })
+
+        self.sign_in()
+        reply = self.client.post(f"/api/employees/{app_id}/work-details", json={
+            "employee_id": "IGTPL600", "department": "Data & AI", "designation": "AI Engineer", "manager_id": "",
+        })
+
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json()["record"]["employee_id"], "IGTPL600")
+        self.assertEqual(reply.json()["record"]["application_status"], "New")  # Update does not itself approve
+
+        moved = self.store.get_json("submission", "IGTPL600")
+        self.assertEqual(moved["application_status"], "New")
+        shared = [item["Key"] for item in self.s3.list_objects_v2(Bucket=SHARED).get("Contents", [])]
+        self.assertIn("employees/IGTPL600.parquet", shared)  # HR tables populated although still pending
+
+    def test_renaming_updates_other_employees_report_to(self):
+        self.store.claim_application("IGTPL700")
+        storage.save_record({
+            "employee_id": "IGTPL700", "application_status": "Approved", "personal_information": {"name": "Manager"},
+        })
+        self.store.claim_application("IGTPL701")
+        storage.save_record({
+            "employee_id": "IGTPL701", "application_status": "Approved", "personal_information": {"name": "Report"},
+            "work_details": {"manager_id": "IGTPL700"},
+        })
+
+        self.sign_in()
+        reply = self.client.post("/api/employees/IGTPL700/work-details", json={
+            "employee_id": "IGTPL709", "department": "", "designation": "", "manager_id": "",
+        })
+
+        self.assertEqual(reply.status_code, 200, reply.text)
+        columns = [name for name, _ in storage.TABLE_SCHEMAS["employees"]]
+        report_row = next(iter(self.store.read_rows("employees", columns, "IGTPL701")), None)
+        self.assertEqual(report_row["manager_id"], "IGTPL709")
+        # the old manager's own id is gone from the employees table, not left as a stray duplicate
+        self.assertEqual(self.store.read_rows("employees", columns, "IGTPL700"), [])
+
+    def test_a_failure_after_the_copy_rolls_back_and_keeps_the_old_id(self):
+        app_id = "APP-TESTFLOW04"
+        self.store.claim_application(app_id)
+        self.store.put_json("submission", app_id, {
+            "application_id": app_id, "application_status": "New", "access_token": "tok5",
+            "personal_information": {"name": "New Hire"},
+        })
+        self.s3.put_object(
+            Bucket=DOCS, Key=f"onboarding/employees/{app_id}/documents/pan.jpg", Body=JPEG,
+            ContentType="image/jpeg", ServerSideEncryption="AES256",
+        )
+
+        self.sign_in()
+        from hr_onboarding import work_details as wd
+        # The first call is the up-front validation (apply_work_details); only the second one, the
+        # cascade inside rename_employee_id (which only runs after copy_application has succeeded), fails.
+        valid_directory = wd.directory(self.store)
+        with mock.patch("hr_onboarding.work_details.directory", side_effect=[valid_directory, RuntimeError("boom")]):
+            reply = self.client.post(f"/api/employees/{app_id}/work-details", json={
+                "employee_id": "IGTPL800", "department": "", "designation": "", "manager_id": "",
+            })
+
+        self.assertEqual(reply.status_code, 500)
+        self.assertIn("Could not change this Employee ID", reply.json()["error"])
+
+        # old_id is exactly as it was; nothing is left behind at the id that was being tried
+        self.assertEqual(self.store.get_json("submission", app_id)["application_id"], app_id)
+        keys = self.docs_keys()
+        self.assertIn(f"onboarding/employees/{app_id}/documents/pan.jpg", keys)
+        self.assertIsNone(self.store.get_json("submission", "IGTPL800"))
+        self.assertNotIn("onboarding/employees/IGTPL800/documents/pan.jpg", keys)
 
     def test_needs_the_login(self):
         self.assertEqual(self.client.get("/api/employees/IGTPL001/documents/pan").status_code, 401)

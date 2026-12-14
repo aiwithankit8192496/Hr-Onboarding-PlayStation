@@ -7,13 +7,16 @@ Not written, because the portal does not collect them: employee_compensation (wh
 employee drew before is not their CTC here), employment_details, leave_records, attendance.
 Columns the portal does not own (work_email, work_location ...) are left as they are: a resave only overwrites the columns built
 below. Department, designation and manager_id ("Report to") are written when HR has set them in the portal (work_details.py).
+
+Only ever called for an approved application (see storage.save_record): the employee_id used as every row's key is the real one
+HR assigned at Approve, never the random application reference a submission starts out under.
 """
 
 import datetime
 import logging
 import re
 
-from hr_onboarding.storage import TABLE_SCHEMAS
+from hr_onboarding.storage import TABLE_SCHEMAS, has_employee_id
 
 
 log = logging.getLogger(__name__)
@@ -39,7 +42,7 @@ def verification_status(checks):
     return "Verified" if statuses == {"match"} else "Pending"
 
 
-# Department, designation and manager_id ("Report to"): once HR's Work details box has a value for this
+# Designation, department and manager_id ("Report to"): once HR's Work details box has a value for this
 # employee at all, it wins outright for all three, blanks included (a re-save must not undo a deliberate
 # clear). Only while HR has never used the box are these columns left as the employees row already has them.
 KEPT_WORK_COLUMNS = ("designation", "department", "manager_id")
@@ -147,7 +150,13 @@ def sync_tables(store, record):
     """Write the record's rows into every table it has data for.
 
     Nothing is written for somebody the HR assistant has moved to the left employees (LEFT_EMP_CHECK=true): a resave must
-    not bring them back. The application record itself is not touched. If that cannot be checked, nothing is written either."""
+    not bring them back. The application record itself is not touched. If that cannot be checked, nothing is written either.
+
+    Nothing is written either for an application that has no real employee_id yet (HR has not approved it): storage.save_record
+    already skips this call in that case, but this guard also protects a direct caller such as a migration script."""
+
+    if not has_employee_id(record):
+        return
 
     try:
         gone = store.has_left(record["employee_id"])

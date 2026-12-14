@@ -89,8 +89,9 @@ LEGACY_NEW = "Pending HR Review"
 # link HR shares is built from it. Set ONBOARDING_URL to the public address on AWS.
 ONBOARDING_URL = os.environ.get("ONBOARDING_URL", "http://127.0.0.1:8000").rstrip("/")
 
-# New IDs are IGTPL001, IGTPL002, ...; EMP-XXXXXXXX is the older random format
-EMPLOYEE_ID_PATTERN = re.compile(r"IGTPL\d{3,}|EMP-[0-9A-F]{8}")
+# A valid key for an application's data: the random reference it starts under (APP-...), or - once HR has
+# approved it, or for one saved before that scheme existed - the real employee ID (IGTPL... or the older EMP-...).
+RECORD_KEY_PATTERN = re.compile(r"APP-[A-Z0-9]{10}|IGTPL\d{3,}|EMP-[0-9A-F]{8}")
 
 # Keys of the fields and documents HR ticks as matching (name, bank.ifsc, payslip_1, ...)
 VERIFIED_KEY_PATTERN = re.compile(r"[A-Za-z0-9_.]{1,60}")
@@ -103,7 +104,7 @@ VERIFIED_KEY_PATTERN = re.compile(r"[A-Za-z0-9_.]{1,60}")
 def load_record(employee_id):
 
     # Only a well-formed ID reaches storage (blocks path tricks)
-    if not EMPLOYEE_ID_PATTERN.fullmatch(employee_id or ""):
+    if not RECORD_KEY_PATTERN.fullmatch(employee_id or ""):
         return None
 
     record = storage.get_store().get_json("submission", employee_id)
@@ -123,7 +124,7 @@ save_record = storage.save_record
 
 def list_documents(employee_id):
 
-    if not EMPLOYEE_ID_PATTERN.fullmatch(employee_id or ""):
+    if not RECORD_KEY_PATTERN.fullmatch(employee_id or ""):
         return []
 
     stored = set(storage.get_store().list_documents(employee_id))
@@ -141,13 +142,17 @@ def list_documents(employee_id):
 
 
 def summarize(record):
-    """The few fields HR needs in the employee list."""
+    """The few fields HR needs in the employee list.
+
+    "employee_id" here is the record's current key: the application reference before HR has approved
+    it (so the list shows that, not an employee ID, for anything still pending - see storage.record_key),
+    the real employee ID afterwards."""
 
     personal = record.get("personal_information", {})
     professional = record.get("professional_details", {})
 
     return {
-        "employee_id": record.get("employee_id", ""),
+        "employee_id": storage.record_key(record),
         "name": personal.get("name", ""),
         "email": personal.get("email", ""),
         "last_designation": professional.get("last_designation", ""),
@@ -204,12 +209,16 @@ async def employee_detail(request: Request):
 
 
 def detail_payload(record):
-    """Everything the detail page needs: the record, its documents and the employee's link."""
+    """Everything the detail page needs: the record, its documents and the employee's link.
 
-    employee_id = record["employee_id"]
+    The record's own "employee_id" is overlaid with its current storage key (storage.record_key): the
+    page always gets a usable key to address this application by, whether that is still its random
+    application reference (not yet approved) or, once HR has approved it, the real employee ID."""
+
+    key = storage.record_key(record)
     token = record.get("access_token")
     # Only applications saved with their form can be reopened by the employee
-    can_flag = bool(token) and storage.get_store().has_form(employee_id)
+    can_flag = bool(token) and storage.get_store().has_form(key)
 
     # The AI checks are shown with today's comparison rules (an older, stricter rule may have saved a
     # difference that is not real). The saved record itself is not changed.
@@ -218,14 +227,19 @@ def detail_payload(record):
     if verification:
         shown = {**record, "bank_details": {**record["bank_details"], "verification": bank.recheck(verification)}}
 
+    shown = {**shown, "employee_id": key}
+
     return {
         "record": shown,
-        "documents": list_documents(employee_id),
-        "application_link": f"{ONBOARDING_URL}/?application={employee_id}&token={token}" if token else "",
+        "documents": list_documents(key),
+        "application_link": f"{ONBOARDING_URL}/?application={key}&token={token}" if token else "",
         "can_flag": can_flag,
         # What the AI agent could not match, as DRAFT flags for HR to edit, remove or send. Nothing is sent from here.
         # Only while HR can still act on it: a decided or already-sent application gets none.
         "agent_flags": flagging.agent_drafts(record) if can_flag and record.get("application_status") in ("New", "Pending") else [],
+        # Empty until HR has approved: the real employee ID (unlike the record's own, possibly overlaid,
+        # "employee_id" above), so the page can tell a draft suggestion from an already-claimed one.
+        "approved_employee_id": key if storage.has_employee_id(record) else "",
     }
 
 
@@ -237,7 +251,7 @@ async def employee_document(request: Request):
 
     store = storage.get_store()
 
-    if document in DOCUMENTS and EMPLOYEE_ID_PATTERN.fullmatch(employee_id):
+    if document in DOCUMENTS and RECORD_KEY_PATTERN.fullmatch(employee_id):
         file_type = DOCUMENTS[document][1]
         filename = f"{document}.{file_type}"
 
@@ -267,7 +281,7 @@ async def employee_photo(request: Request):
     employee_id = request.path_params["employee_id"]
     filename = "photo." + DOCUMENTS["photo"][1]
 
-    if not EMPLOYEE_ID_PATTERN.fullmatch(employee_id):
+    if not RECORD_KEY_PATTERN.fullmatch(employee_id):
         return JSONResponse({"error": "Document not found."}, status_code=404)
 
     content = storage.get_store().get_document(employee_id, filename)
@@ -278,6 +292,41 @@ async def employee_photo(request: Request):
     jsonlog.set_employee(employee_id)
     log.info("Photograph read for the application download")
     return Response(content, media_type=MEDIA_TYPES[DOCUMENTS["photo"][1]], headers={"Cache-Control": "no-store"})
+
+
+def apply_work_details(store, record, details):
+    """Validate and apply department, designation, Report to and (most notably) the Employee ID to
+    `record`, right away, whatever the application's status - the real data is renamed immediately
+    if the Employee ID changed (work_details.rename_employee_id). Returns (message, status_code) if
+    anything was wrong or the rename failed, else None (the record has been saved either way)."""
+
+    current_key = storage.record_key(record)
+    wrong = work_details.problems(current_key, details, work_details.directory(store))
+
+    if wrong:
+        return " ".join(wrong), 400
+
+    candidate = str(details.get("employee_id") or "").strip().upper()
+    new_id = None
+
+    if candidate and candidate != current_key:
+        try:
+            new_id = work_details.finalize_employee_id(store, candidate)
+        except ValueError as error:
+            return str(error), 400
+
+    changes = work_details.apply(record, details)
+
+    if new_id:
+        try:
+            work_details.rename_employee_id(store, record, new_id)
+        except Exception:
+            log.exception("Could not rename the employee to %s", new_id)
+            return "Could not change this Employee ID. Please try again.", 500
+    elif changes:
+        save_record(record)
+
+    return None
 
 
 async def update_status(request: Request):
@@ -313,14 +362,22 @@ async def update_status(request: Request):
             status_code=409,
         )
 
+    if isinstance(details, dict):
+        error = apply_work_details(storage.get_store(), record, details)
+
+        if error:
+            message, status_code = error
+            return JSONResponse({"error": message}, status_code=status_code)
+
+    # Whether it came with this decision or was already set earlier with Update
+    if status == "Approved" and not storage.has_employee_id(record):
+        return JSONResponse({"error": "Assign an Employee ID before approving."}, status_code=400)
+
     record["application_status"] = status
     record["reviewed_at"] = datetime.datetime.now().isoformat()
 
-    if isinstance(details, dict):
-        work_details.apply(record, details)
-
     save_record(record)
-    jsonlog.set_employee(employee_id)
+    jsonlog.set_employee(storage.record_key(record))
     log.info("HR set the application to %s", status)  # Approved, Rejected or Pending
 
     return JSONResponse(detail_payload(record))
@@ -369,7 +426,10 @@ async def work_details_options(request: Request):
 
 
 async def save_work_details(request: Request):
-    """HR sets or changes department, designation and Report to for one employee (new or existing)."""
+    """HR sets or changes the employee ID, department, designation and Report to for one employee
+    (new or existing) - applied right away, pending or already approved. A changed Employee ID
+    renames the employee everywhere immediately (work_details.rename_employee_id, via
+    apply_work_details); the front end confirms with HR first when one is already approved."""
 
     employee_id = request.path_params["employee_id"]
     record = load_record(employee_id)
@@ -383,15 +443,15 @@ async def save_work_details(request: Request):
         body = None
 
     if not isinstance(body, dict) or set(body) - set(work_details.FIELDS):
-        return JSONResponse({"error": "Send department, designation and manager_id only."}, status_code=400)
+        return JSONResponse({"error": "Send employee_id, department, designation and manager_id only."}, status_code=400)
 
-    wrong = work_details.problems(employee_id, body, work_details.directory(storage.get_store()))
+    error = apply_work_details(storage.get_store(), record, body)
 
-    if wrong:
-        return JSONResponse({"error": " ".join(wrong)}, status_code=400)
+    if error:
+        message, status_code = error
+        return JSONResponse({"error": message}, status_code=status_code)
 
-    if work_details.apply(record, body):
-        save_record(record)                                  # also writes the employees row (hr_tables.sync_tables)
+    jsonlog.set_employee(storage.record_key(record))
 
     return JSONResponse(detail_payload(record))
 
@@ -950,6 +1010,9 @@ async function withBodyHash(options = {}) {
 
 // true when the portal asks for a sign-in (the sign-out button is shown)
 const AUTH_ON = __AUTH_ON__;
+
+// Where the "HR Assistant" header button opens the separate HR RAG assistant app
+const HR_ASSISTANT_URL = __HR_ASSISTANT_URL__;
 
 async function signOut() {
   await request("/logout", { method: "POST", body: "{}", headers: { "Content-Type": "application/json" } }).catch(() => {});
@@ -1565,8 +1628,8 @@ function DocViewer({ docs, activeKey, onActive, employeeId, statusOf, children }
 // Employee detail: the seven-step review
 // ---------------------------------------------------------------
 
-// Work details HR sets: department, designation and "Report to" (saved into the employee's row; the HR assistant reads them as they are).
-function WorkDetails({ employeeId, work, setWork, onSaved, updating }) {
+// Work details HR sets: the real employee ID, department, designation and "Report to" (saved into the employee's row; the HR assistant reads them as they are).
+function WorkDetails({ employeeId, assignedEmployeeId, work, setWork, onSaved, updating }) {
   const [options, setOptions] = useState(null);
   const [error, setError] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -1575,6 +1638,14 @@ function WorkDetails({ employeeId, work, setWork, onSaved, updating }) {
   useEffect(() => {
     request("/api/work-details/options").then(setOptions).catch((e) => setError(e.message));
   }, []);
+
+  // A live suggestion fills the field once, only while nothing has been set yet (no draft and not
+  // already approved) - HR can still change it; nothing is claimed until Approve.
+  useEffect(() => {
+    if (options && options.suggested_employee_id && !work.employee_id && !assignedEmployeeId) {
+      setWork((current) => ({ ...current, employee_id: options.suggested_employee_id }));
+    }
+  }, [options]);
 
   const people = (options && options.employees) || [];
   const others = people.filter((p) => p.employee_id !== employeeId);
@@ -1590,6 +1661,12 @@ function WorkDetails({ employeeId, work, setWork, onSaved, updating }) {
   };
 
   async function save() {
+    if (assignedEmployeeId && work.employee_id && work.employee_id !== assignedEmployeeId) {
+      const confirmed = window.confirm(
+        `This employee is already approved as ${assignedEmployeeId}. Changing it to ${work.employee_id} moves all of their data to the new ID. Continue?`
+      );
+      if (!confirmed) return;
+    }
     setSaving(true); setError(null); setSaved(null);
     try {
       const data = await request(`/api/employees/${encodeURIComponent(employeeId)}/work-details`, {
@@ -1608,6 +1685,10 @@ function WorkDetails({ employeeId, work, setWork, onSaved, updating }) {
     <div className="card inner work-details">
       <div className="sub" style={{ marginTop: 0 }}>💼 Work details</div>
       <p className="caption">Set before approving, or change them later. "Report to" decides who sees this employee's track record in the HR assistant.</p>
+      <label className="wd-field">Employee ID
+        <input value={work.employee_id} maxLength={20} placeholder="e.g. IGTPL007"
+               onChange={(e) => setWork({ ...work, employee_id: e.target.value.toUpperCase() })} />
+      </label>
       <label className="wd-field">Department
         <select value={work.department} onChange={(e) => setWork({ ...work, department: e.target.value })}>
           <option value="">(not set)</option>
@@ -1625,7 +1706,7 @@ function WorkDetails({ employeeId, work, setWork, onSaved, updating }) {
       </label>
       {managerText && !work.manager_id && <p className="caption">Choose a person from the list.</p>}
       <div className="actions" style={{ marginTop: 8 }}>
-        <ActionButton className="btn neutral" busy={saving} busyText="Saving…" disabled={updating} onClick={save}>Save work details</ActionButton>
+        <ActionButton className="btn neutral" busy={saving} busyText="Updating…" disabled={updating} onClick={save}>Update</ActionButton>
       </div>
       {error && <div className="alert error" role="alert">{error}</div>}
       {saved && <div className="alert success" role="status">{saved}</div>}
@@ -1637,7 +1718,10 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onDismissAge
   const { record, documents } = detail;
   const [work, setWork] = useState(() => {
     const saved = record.work_details || {};
-    return { department: saved.department || "", designation: saved.designation || "", manager_id: saved.manager_id || "" };
+    return {
+      employee_id: saved.employee_id || "", department: saved.department || "",
+      designation: saved.designation || "", manager_id: saved.manager_id || "",
+    };
   });
 
   const [stepIndex, setStepIndex] = useState(0);
@@ -1900,7 +1984,7 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onDismissAge
     setActionHint(null);
     if (notChecked.length && !window.confirm(`${notChecked.length} item${notChecked.length === 1 ? " is" : "s are"} not ticked as matching yet. Approve anyway?`)) return;
     // The work details filled in on this page go with the approval (checked by the server first).
-    return onStatusChange("Approved", work.department || work.designation || work.manager_id ? work : undefined);
+    return onStatusChange("Approved", work.employee_id || work.department || work.designation || work.manager_id ? work : undefined);
   };
   const reject = () => {
     if (window.confirm("Reject this application?")) return onStatusChange("Rejected");
@@ -2021,7 +2105,7 @@ function EmployeeDetail({ detail, onStatusChange, onRequestChanges, onDismissAge
         </div>
       </div>
 
-      <WorkDetails employeeId={record.employee_id} work={work} setWork={setWork} onSaved={onDetail} updating={updating} />
+      <WorkDetails employeeId={record.employee_id} assignedEmployeeId={detail.approved_employee_id} work={work} setWork={setWork} onSaved={onDetail} updating={updating} />
 
       <div className="actions">
         <ActionButton className="btn send" busyText="Sending…" disabled={updating} onClick={sendFlags}>
@@ -2214,6 +2298,18 @@ function App() {
       .catch((error) => setDetailError(error.message));
   }, [selectedId]);
 
+  // Approving for the first time (or correcting an already-approved ID from Work details) moves the
+  // application onto a new key: the list and the selection follow it here, so later actions on this
+  // same employee keep addressing the right place.
+  function applyDetail(data, extra = {}) {
+    const newId = data.record.employee_id;
+    setDetail(data);
+    setEmployees((current) => current.map((employee) =>
+      employee.employee_id === selectedId ? { ...employee, employee_id: newId, ...extra } : employee
+    ));
+    if (newId !== selectedId) setSelectedId(newId);
+  }
+
   async function changeStatus(status, workDetails) {
     setUpdating(true);
     setMessage(null);
@@ -2223,10 +2319,7 @@ function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(workDetails ? { status, work_details: workDetails } : { status }),
       });
-      setDetail(data);
-      setEmployees((current) => current.map((employee) =>
-        employee.employee_id === selectedId ? { ...employee, application_status: status } : employee
-      ));
+      applyDetail(data, { application_status: status });
       setMessage({ type: "success", text: `Status updated to "${status}".` });
     } catch (error) {
       setMessage({ type: "error", text: error.message });
@@ -2305,6 +2398,7 @@ function App() {
         </div>
         <div className="hero-actions">
           <ThemeToggle onDark />
+          <a className="btn light" href={HR_ASSISTANT_URL} target="_blank" rel="noopener noreferrer">🤖 HR Assistant</a>
           <ActionButton className="btn light" busy={loading} busyText="Refreshing…" onClick={() => loadEmployees()}>
             ⟳ Refresh
           </ActionButton>
@@ -2351,12 +2445,14 @@ function App() {
             <div className="card empty-state"><p>Loading employee details...</p></div>
           )}
 
+          {/* The key uses application_id (permanent, never changes on a rename) rather than employee_id,
+              so saving a renamed Employee ID does not reset the view back to the first step. */}
           {detail && (
             <EmployeeDetail
-              key={`${detail.record.employee_id}:${detail.record.resubmitted_at || detail.record.submitted_at}`}
+              key={`${detail.record.application_id || detail.record.employee_id}:${detail.record.resubmitted_at || detail.record.submitted_at}`}
               detail={detail}
               onStatusChange={changeStatus}
-              onDetail={setDetail}
+              onDetail={applyDetail}
               onRequestChanges={requestChanges}
               onDismissAgentFlag={dismissAgentFlag}
               onSaveVerification={saveVerification}
@@ -2392,6 +2488,10 @@ except ValueError as error:
 AUTH_ON = bool(USERS)
 SESSION_SECRET = os.environ.get("SESSION_SECRET", "")
 COOKIE_SECURE = os.environ.get("HR_COOKIE_SECURE", "1") != "0"  # "0" only for http://localhost in a browser that refuses it
+
+# Where the HR RAG assistant (a separate app) lives; the header's "HR Assistant" button links there.
+# Defaults to the local dev instance; set this on AWS to the assistant's real URL.
+HR_ASSISTANT_URL = os.environ.get("HR_ASSISTANT_URL", "http://localhost:6001")
 
 if AUTH_ON and len(SESSION_SECRET) < hr_login.MIN_SECRET_LENGTH:
     raise RuntimeError(f"SESSION_SECRET is missing or shorter than {hr_login.MIN_SECRET_LENGTH} characters.")
@@ -2694,7 +2794,7 @@ ASSETS = assets.AssetSet("hr", {
     "hr": lambda: theme.inject(PAGE),
     "login": lambda: theme.inject(LOGIN_PAGE),
 })
-ASSETS.tokens = lambda: {"__AUTH_ON__": "true" if AUTH_ON else "false"}
+ASSETS.tokens = lambda: {"__AUTH_ON__": "true" if AUTH_ON else "false", "__HR_ASSISTANT_URL__": json.dumps(HR_ASSISTANT_URL)}
 
 app = Starlette(
     routes=[

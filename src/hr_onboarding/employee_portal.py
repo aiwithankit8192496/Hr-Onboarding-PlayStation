@@ -74,7 +74,9 @@ def waiting_for_employee(record):
         return True
     return status == "Pending" and any(flag.get("status") == "open" for flag in record.get("flags", []))
 
-EMPLOYEE_ID_PATTERN = re.compile(r"IGTPL\d{3,}|EMP-[0-9A-F]{8}")
+# A valid key for an application's data: the random reference it starts under (APP-...), or - for one
+# saved before that scheme existed, or already approved - the real employee ID (IGTPL... or the older EMP-...).
+RECORD_KEY_PATTERN = re.compile(r"APP-[A-Z0-9]{10}|IGTPL\d{3,}|EMP-[0-9A-F]{8}")
 
 # Uploaded document form key -> (label, file type), saved as uploads/<employee_id>/<key>.<type>
 DOCUMENTS = {
@@ -104,9 +106,6 @@ ALL_DOCUMENTS = {**DOCUMENTS, **OPTIONAL_DOCUMENTS, **bank.DOCUMENTS}
 # A Lambda function takes at most 6 MB per request, so a document read by the AI model is sent on
 # its own and refused above this (the page shrinks photos first); the real upload goes to S3.
 MAX_EXTRACT_REQUEST_BYTES = 5_500_000
-
-# Employee IDs run IGTPL001, IGTPL002, ... (more digits once past 999)
-EMPLOYEE_ID_PREFIX = "IGTPL"
 
 def load_env_file(path):
     """Put KEY=VALUE lines of a .env file into os.environ (real environment variables win)."""
@@ -203,6 +202,13 @@ EXPERIENCE_FIELDS = (
     "total_experience", "organisation", "period_from", "period_to", "joining_designation",
     "last_designation", "joining_salary", "last_salary", "job_responsibility",
 )
+
+# Two senior colleagues "from your last organisation": a fresher has none, so these are optional for them
+# (still validated if they choose to fill one in).
+REFERENCE_FIELDS = ("ref1_name", "ref1_designation", "ref1_contact", "ref2_name", "ref2_designation", "ref2_contact")
+
+# Required for everyone except a fresher, who may leave them empty
+ONLY_WHEN_EXPERIENCED = EXPERIENCE_FIELDS + REFERENCE_FIELDS
 
 
 def has_experience(data):
@@ -823,7 +829,7 @@ def validate(data, family, education, documents):
     missing_fields = [
         label
         for label, key in REQUIRED_FIELDS.items()
-        if not str(values.get(key) or "").strip() and (experienced or key not in EXPERIENCE_FIELDS)
+        if not str(values.get(key) or "").strip() and (experienced or key not in ONLY_WHEN_EXPERIENCED)
     ]
 
     if missing_fields:
@@ -880,6 +886,8 @@ def validate(data, family, education, documents):
         return "Personal Email: please enter a valid email address."
 
     for key, label in PHONE_FIELDS.items():
+        if not str(data.get(key) or "").strip():
+            continue  # left blank: fine for an optional field; a required one was already caught above
         error = validate_phone(data.get(f"{key}_code"), data[key], label)
         if error:
             return error
@@ -971,23 +979,29 @@ def normalise_languages(text):
     return known, unknown
 
 
-def next_employee_id():
-    """One more than the highest IGTPL number already saved (reserved in S3, so servers never clash)."""
+def new_application_id():
+    """A random, unguessable reference for an application before HR assigns the real employee ID."""
 
-    pattern = re.compile(rf"{EMPLOYEE_ID_PREFIX}(\d+)")
-
-    def numbers(ids):
-        return [int(match.group(1)) for employee_id in ids if (match := pattern.fullmatch(employee_id))]
-
-    return storage.get_store().claim_id(lambda number: f"{EMPLOYEE_ID_PREFIX}{number:03d}", numbers)
+    return "APP-" + secrets.token_hex(5).upper()
 
 
-def build_record(data, family, education, employee_id=None):
+def claim_application_id(store):
+    """A new application_id, reserved so a (vanishingly unlikely) collision with another
+    application is caught rather than silently overwriting it."""
 
-    employee_id = employee_id or next_employee_id()
+    while True:
+        application_id = new_application_id()
+        if store.claim_application(application_id):
+            return application_id
+
+
+def build_record(data, family, education, identity):
+    """`identity` is {"application_id": ...} for a brand new submission or one already under that
+    scheme, or {"employee_id": ...} when resuming a submission saved before this distinction
+    existed (requirement: existing records are never changed to the new scheme)."""
 
     return {
-        "employee_id": employee_id,
+        **identity,
 
         "personal_information": {
             "name": data["name"],
@@ -1262,10 +1276,10 @@ async def submit(request: Request):
     if data.get("same_address"):
         data["current_address"] = data["permanent_address"]
 
-    # An employee sending back an application HR flagged: same ID, same private link
+    # An employee sending back an application HR flagged: same reference, same private link
     existing = None
-    if form.get("employee_id"):
-        existing = load_application(form.get("employee_id"), form.get("token"))
+    if form.get("application_id"):
+        existing = load_application(form.get("application_id"), form.get("token"))
         if existing is None:
             return JSONResponse({"error": "This application link is not valid."}, status_code=403)
         if not waiting_for_employee(existing):
@@ -1292,13 +1306,13 @@ async def submit(request: Request):
     upload_id = form.get("upload_id")
 
     if direct:
-        # The files wait under pending/<upload id>/ (see upload_urls); the employee ID does not exist
-        # yet. It is claimed below, after the form and the files have been checked.
+        # The files wait under pending/<upload id>/ (see upload_urls); the application reference does
+        # not exist yet. It is claimed below, after the form and the files have been checked.
         if not storage.UPLOAD_ID.fullmatch(upload_id or ""):
             return JSONResponse({"error": "This application could not be matched to its uploads. Please start again."}, status_code=400)
 
         if existing:
-            jsonlog.set_employee(existing["employee_id"])
+            jsonlog.set_employee(storage.record_key(existing))
 
         try:
             listed = json.loads(form.get("uploaded") or "[]")
@@ -1355,8 +1369,13 @@ async def submit(request: Request):
 
     data["languages"] = ", ".join(normalise_languages(data["languages"])[0])
 
-    # A new application claims its ID here, only now that everything has been checked
-    record = build_record(data, family, education, existing["employee_id"] if existing else None)
+    # A new application claims its reference here, only now that everything has been checked. A
+    # resubmission keeps whichever key(s) its existing data is already under.
+    if existing:
+        identity = {key: existing[key] for key in ("application_id", "employee_id") if existing.get(key)}
+    else:
+        identity = {"application_id": claim_application_id(store)}
+    record = build_record(data, family, education, identity)
 
     now = datetime.datetime.now().isoformat()
     if existing:
@@ -1378,8 +1397,8 @@ async def submit(request: Request):
         record["access_token"] = secrets.token_urlsafe(16)
         record["flags"] = []
 
-    # Keep the uploaded documents, in this employee's own folder, so HR can review them in hr_portal.py
-    employee_id = record["employee_id"]
+    # Keep the uploaded documents, in this application's own folder, so HR can review them in hr_portal.py
+    employee_id = storage.record_key(record)
     jsonlog.set_employee(employee_id)
 
     record["documents"] = {}
@@ -1481,16 +1500,23 @@ async def upload_urls(request: Request):
     return JSONResponse({"upload_id": upload_id, "uploads": uploads})
 
 
-def load_application(employee_id, token):
-    """The saved record when `token` is the private key of that application, else None."""
+def load_application(application_id, token):
+    """The saved record when `token` is the private key of that application, else None.
 
-    if not EMPLOYEE_ID_PATTERN.fullmatch(employee_id or ""):
+    HR may later rename the employee (work_details.rename_employee_id): application_id then points
+    at a small forwarding marker ("moved_to") rather than being deleted, so the employee's own
+    private link keeps opening their application under its new key."""
+
+    if not RECORD_KEY_PATTERN.fullmatch(application_id or ""):
         return None
 
-    record = storage.get_store().get_json("submission", employee_id)
+    record = storage.get_store().get_json("submission", application_id)
 
     if record is None:
         return None
+
+    if record.get("moved_to"):
+        return load_application(record["moved_to"], token)
 
     expected = str(record.get("access_token") or "")
 
@@ -1504,23 +1530,23 @@ async def application(request: Request):
     """The employee's own application: status, open HR flags and (when HR asked for
     changes) the form as submitted plus the list of uploaded documents."""
 
-    employee_id = request.path_params["employee_id"]
-    record = load_application(employee_id, request.query_params.get("token"))
+    record = load_application(request.path_params["application_id"], request.query_params.get("token"))
 
     if record is None:
         return JSONResponse({"error": "This application link is not valid."}, status_code=403)
 
+    application_id = storage.record_key(record)
     status = record.get("application_status", STATUS_NEW)
     store = storage.get_store()
-    editable = waiting_for_employee(record) and store.has_form(employee_id)
+    editable = waiting_for_employee(record) and store.has_form(application_id)
 
     return JSONResponse({
-        "employee_id": employee_id,
+        "application_id": application_id,
         "name": record.get("personal_information", {}).get("name", ""),
         "status": "New" if status == "Pending HR Review" else status,
         "editable": editable,
         "flags": [flagging.masked_flag(flag) for flag in record.get("flags", []) if flag.get("status") == "open"],
-        "form": store.get_json("form", employee_id) if editable else None,
+        "form": store.get_json("form", application_id) if editable else None,
         "documents": [
             {"key": key, "filename": filename}
             for key, filename in record.get("documents", {}).items()
@@ -1530,14 +1556,13 @@ async def application(request: Request):
 
 async def application_document(request: Request):
 
-    employee_id = request.path_params["employee_id"]
-    record = load_application(employee_id, request.query_params.get("token"))
+    record = load_application(request.path_params["application_id"], request.query_params.get("token"))
     filename = (record or {}).get("documents", {}).get(request.path_params["document"])
 
     if not filename:
         return JSONResponse({"error": "Document not found."}, status_code=404)
 
-    content = storage.get_store().get_document(employee_id, filename)
+    content = storage.get_store().get_document(storage.record_key(record), filename)
 
     if content is None:
         return JSONResponse({"error": "Document not found."}, status_code=404)
@@ -2207,16 +2232,6 @@ pre {
 @keyframes pop { from { transform: scale(0.4); opacity: 0; } to { transform: scale(1); opacity: 1; } }
 .success h2 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.02em; }
 .success > p { margin: 0 auto; max-width: 480px; color: var(--muted); }
-.emp-id {
-  display: inline-flex; flex-direction: column; gap: 2px;
-  margin: 22px 0 6px;
-  padding: 12px 22px;
-  border: 1px dashed var(--line-strong);
-  border-radius: 12px;
-  background: var(--surface-2);
-}
-.emp-id small { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
-.emp-id strong { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: 20px; letter-spacing: 0.04em; }
 .doc-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin: 24px 0; text-align: left; }
 .doc-chip { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; font-weight: 500; }
 .doc-chip svg { color: var(--success); flex: none; }
@@ -2468,7 +2483,7 @@ const SECTIONS = [
   { id: "family", title: "Family Details", subtitle: "Members of your immediate family", icon: "users" },
   { id: "education", title: "Education", subtitle: "Your qualifications and highest certificate", icon: "cap" },
   { id: "experience", title: "Professional Experience", subtitle: "Details of your previous employment. Freshers can skip this section.", icon: "briefcase" },
-  { id: "references", title: "References", subtitle: "Two senior colleagues from your last organisation", icon: "chat" },
+  { id: "references", title: "References", subtitle: "Two senior colleagues from your last organisation. Freshers can skip this section.", icon: "chat" },
   { id: "bank", title: "Bank Details", subtitle: "Bank account details. The last 6 payslips and the relieving letter are needed only if you have work experience.", icon: "building" },
   { id: "policies", title: "Company Policies", subtitle: "Read and sign the NDA, Statutory Declaration, Anti-Bribery and HR Policy", icon: "file" },
   { id: "declaration", title: "Review & Submit", subtitle: "Check all your information, then confirm and submit", icon: "shield" },
@@ -2489,8 +2504,9 @@ const STEP_OF = Object.fromEntries(
 );
 
 // The Bank Details step blocks Next (and counts towards the progress %) only for someone with work
-// experience, who must upload payslips and a relieving letter. A fresher can skip it.
-const requiredSections = (experienced) => SECTIONS.filter(({ id }) => id !== "bank" || experienced);
+// experience, who must upload payslips and a relieving letter. References (senior colleagues from the
+// last organisation) are the same: a fresher has none, so neither is required of them.
+const requiredSections = (experienced) => SECTIONS.filter(({ id }) => experienced || (id !== "bank" && id !== "references"));
 
 const PERSONAL_KEYS = [
   "name", "father_name", "dob", "age", "pan_number", "aadhaar_number", "mobile",
@@ -2685,7 +2701,7 @@ function sectionCompletion(form, files, experienced) {
       form.education.some((row) => rowHasData(row, ["Qualification"])) &&
       Boolean(files.education_certificate),
     experience: !experienced || allFilled(EXPERIENCE_KEYS),
-    references: allFilled(REFERENCE_KEYS),
+    references: !experienced || allFilled(REFERENCE_KEYS),
     bank: experienced ? experienceDocumentsMissing(form, files).length === 0 : bankComplete(form, files),
     policies: policiesComplete(form),
     declaration: form.declaration,
@@ -3682,7 +3698,7 @@ function applicationPage(record, photoUrl) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Onboarding - ${escapeHtml(record.employee_id)}</title>
+<title>Onboarding - ${escapeHtml(record.application_id)}</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; background: #f4f6fb; color: #0f172a; font: 14px/1.5 "Segoe UI", system-ui, sans-serif; }
@@ -3717,7 +3733,7 @@ function applicationPage(record, photoUrl) {
     <h1>${escapeHtml(personal.name)}</h1>
     <p>Employee Onboarding Application</p>
     <p>Status: ${escapeHtml(record.application_status)}${submitted ? ` · Submitted ${escapeHtml(submitted)}` : ""}</p>
-    <span class="id">${escapeHtml(record.employee_id)}</span>
+    <span class="id">${escapeHtml(record.application_id)}</span>
   </div>
 </header>
 ${section("Personal Information", grid(
@@ -3789,7 +3805,7 @@ ${section("Declaration", `<p class="declaration">✓ The employee confirmed that
 
 function SubmissionResult({ record, photo, onReset }) {
   const applicationLink =
-    `${location.origin}/?application=${record.employee_id}&token=${encodeURIComponent(record.access_token || "")}`;
+    `${location.origin}/?application=${record.application_id}&token=${encodeURIComponent(record.access_token || "")}`;
 
   const download = async () => {
     const photoUrl = photo ? await readAsDataUrl(photo).catch(() => null) : null;
@@ -3797,7 +3813,7 @@ function SubmissionResult({ record, photo, onReset }) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${record.employee_id}-onboarding-form.html`;
+    link.download = `${record.application_id}-onboarding-form.html`;
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -3812,11 +3828,6 @@ function SubmissionResult({ record, photo, onReset }) {
           ? "Your updated application is back with HR as a new review."
           : "HR will review your details and documents and get back to you shortly."}
       </p>
-
-      <div className="emp-id">
-        <small>Your Employee ID</small>
-        <strong>{record.employee_id}</strong>
-      </div>
 
       <div className="emp-link">
         <small>Keep this private link: it opens your application if HR asks for changes</small>
@@ -4115,7 +4126,6 @@ function ApplicationStatus({ edit }) {
           <>
             <h2>Hello {edit.name}, your application is {edit.status.toLowerCase()}</h2>
             <p>{STATUS_TEXT[edit.status] || ""}</p>
-            <div className="emp-id"><small>Employee ID</small><strong>{edit.id}</strong></div>
           </>
         )}
       </section>
@@ -4517,7 +4527,7 @@ function App() {
     const body = new FormData();
     body.append("data", JSON.stringify(form));
     if (EDIT_LINK) {
-      body.append("employee_id", EDIT_LINK.id);
+      body.append("application_id", EDIT_LINK.id);
       body.append("token", EDIT_LINK.token);
     }
     if (!DIRECT_UPLOAD) {
@@ -4898,9 +4908,9 @@ function App() {
                 {[1, 2].map((n) => (
                   <div className="ref-card" key={n}>
                     <h3><span className="ref-num">{n}</span>Senior reference {n}</h3>
-                    <Field label="Full Name" required><input {...bind(`ref${n}_name`)} /></Field>
-                    <Field label="Designation" required><input {...bind(`ref${n}_designation`)} /></Field>
-                    <Field label="Contact Number" required group error={errors[`ref${n}_contact`]}>
+                    <Field label="Full Name" required={experienced}><input {...bind(`ref${n}_name`)} /></Field>
+                    <Field label="Designation" required={experienced}><input {...bind(`ref${n}_designation`)} /></Field>
+                    <Field label="Contact Number" required={experienced} group error={errors[`ref${n}_contact`]}>
                       <PhoneInput {...bindPhone(`ref${n}_contact`)} />
                     </Field>
                   </div>
@@ -5009,8 +5019,8 @@ app = Starlette(
         Route("/api/extract-education", extract_education, methods=["POST"]),
         Route("/api/extract-bank", extract_bank, methods=["POST"]),
         Route("/api/extract-resume", extract_resume, methods=["POST"]),
-        Route("/api/application/{employee_id}", application),
-        Route("/api/application/{employee_id}/documents/{document}", application_document),
+        Route("/api/application/{application_id}", application),
+        Route("/api/application/{application_id}/documents/{document}", application_document),
         Route("/api/upload-urls", upload_urls, methods=["POST"]),
         Route("/api/submit", submit, methods=["POST"]),
     ],

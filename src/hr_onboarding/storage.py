@@ -49,6 +49,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 from decimal import Decimal
@@ -97,6 +98,66 @@ class LocalStore:
     def claim_id(self, make_id, numbers):
         # One server process and no await between this and the save, so no two get the same number
         return make_id(max(numbers(self.list_ids()), default=0) + 1)
+
+    def peek_next_id(self, make_id, numbers):
+        # No claim is ever reserved here (nothing is written), so this never burns a number
+        return make_id(max(numbers(self.list_ids()), default=0) + 1)
+
+    def claim_application(self, application_id):
+        # Nothing to reserve: put_json simply writes the file (unlike DynamoDB, there is no
+        # "the item must already exist" precondition to satisfy first)
+        return True
+
+    def copy_application(self, old_id, new_id):
+        """Copy the submission, the form and every document from old_id to new_id, verifying the
+        documents as it goes. Nothing at old_id is touched. Raises - and removes whatever it had
+        copied to new_id - if new_id already has an application or anything fails to verify."""
+
+        if self.get_json("submission", new_id) is not None:
+            raise RuntimeError(f"{new_id} already has an application.")
+
+        copied_kinds, copied_docs = [], []
+        try:
+            for kind, folder in (("submission", self.submissions), ("form", self.forms)):
+                old_path = folder / f"{old_id}.json"
+                if old_path.is_file():
+                    (folder / f"{new_id}.json").write_text(old_path.read_text(encoding="utf-8"), encoding="utf-8")
+                    copied_kinds.append(kind)
+
+            old_dir = self.uploads / old_id
+            if old_dir.is_dir():
+                new_dir = self.uploads / new_id
+                new_dir.mkdir(exist_ok=True)
+                for file in old_dir.iterdir():
+                    (new_dir / file.name).write_bytes(file.read_bytes())
+                    copied_docs.append(file.name)
+
+            if set(self.list_documents(new_id)) != set(self.list_documents(old_id)):
+                raise RuntimeError("Copying the documents did not verify.")
+        except Exception:
+            for name in copied_docs:
+                (self.uploads / new_id / name).unlink(missing_ok=True)
+            for kind in copied_kinds:
+                folder = self.submissions if kind == "submission" else self.forms
+                (folder / f"{new_id}.json").unlink(missing_ok=True)
+            raise
+
+    def delete_application(self, key):
+        """Hard delete: used only to undo a copy_application that was not followed through (the
+        normal retirement of an old key is tombstone_application, which keeps its link working)."""
+
+        (self.submissions / f"{key}.json").unlink(missing_ok=True)
+        (self.forms / f"{key}.json").unlink(missing_ok=True)
+        shutil.rmtree(self.uploads / key, ignore_errors=True)
+
+    def tombstone_application(self, old_id, new_id):
+        """Retire old_id once its copy at new_id is complete: the form and documents are no longer
+        needed under the old key, but the submission becomes a small forwarding marker (no personal
+        data) so the employee's private link to old_id keeps working (see employee_portal.load_application)."""
+
+        (self.forms / f"{old_id}.json").unlink(missing_ok=True)
+        shutil.rmtree(self.uploads / old_id, ignore_errors=True)
+        self.put_json("submission", old_id, {"moved_to": new_id})
 
     def get_json(self, kind, employee_id):
         folder = self.submissions if kind == "submission" else self.forms
@@ -279,6 +340,78 @@ class S3Store:
                 if error.response["Error"]["Code"] not in ("PreconditionFailed", "ConditionalRequestConflict"):
                     raise
                 number += 1
+
+    def peek_next_id(self, make_id, numbers):
+        # A preview only: nothing is reserved, so this never burns a number
+        return make_id(max(numbers(self.list_ids()), default=0) + 1)
+
+    def claim_application(self, application_id):
+        # Nothing to reserve: put_json simply writes the object (unlike DynamoDB, there is no
+        # "the item must already exist" precondition to satisfy first)
+        return True
+
+    def _create_json(self, kind, key, data):
+        """Write `data` as a brand new submission/form at `key` - overridden where the backend
+        needs a "must not already exist" precondition instead of put_json's ordinary write."""
+
+        self.put_json(kind, key, data)
+
+    def _delete_json(self, kind, key):
+        self.client.delete_object(Bucket=self.bucket, Key=self._key(key, self._json_name(kind)))
+
+    def copy_application(self, old_id, new_id):
+        """Copy the submission, the form and every document from old_id to new_id, verifying the
+        documents as it goes. Nothing at old_id is touched. Raises - and removes whatever it had
+        copied to new_id - if new_id already has an application or anything fails to verify."""
+
+        if self.get_json("submission", new_id) is not None:
+            raise RuntimeError(f"{new_id} already has an application.")
+
+        copied_kinds, copied_docs = [], []
+        try:
+            for kind in ("submission", "form"):
+                data = self.get_json(kind, old_id)
+                if data is not None:
+                    self._create_json(kind, new_id, data)
+                    copied_kinds.append(kind)
+
+            filenames = self.list_documents(old_id)
+            for filename in filenames:
+                self.client.copy_object(
+                    Bucket=self.documents_bucket,
+                    Key=self._key(new_id, f"documents/{filename}"),
+                    CopySource={"Bucket": self.documents_bucket, "Key": self._key(old_id, f"documents/{filename}")},
+                    MetadataDirective="COPY", **self.encryption,
+                )
+                copied_docs.append(filename)
+
+            if set(self.list_documents(new_id)) != set(filenames):
+                raise RuntimeError("Copying the documents did not verify.")
+        except Exception:
+            for filename in copied_docs:
+                self.delete_document(new_id, filename)
+            for kind in copied_kinds:
+                self._delete_json(kind, new_id)
+            raise
+
+    def delete_application(self, key):
+        """Hard delete: used only to undo a copy_application that was not followed through (the
+        normal retirement of an old key is tombstone_application, which keeps its link working)."""
+
+        for filename in self.list_documents(key):
+            self.delete_document(key, filename)
+        for kind in ("submission", "form"):
+            self._delete_json(kind, key)
+
+    def tombstone_application(self, old_id, new_id):
+        """Retire old_id once its copy at new_id is complete: the form and documents are no longer
+        needed under the old key, but the submission becomes a small forwarding marker (no personal
+        data) so the employee's private link to old_id keeps working (see employee_portal.load_application)."""
+
+        for filename in self.list_documents(old_id):
+            self.delete_document(old_id, filename)
+        self._delete_json("form", old_id)
+        self.put_json("submission", old_id, {"moved_to": new_id})
 
     def _json_name(self, kind):
         return "submission.json" if kind == "submission" else "form.json"
@@ -683,6 +816,46 @@ class DynamoS3Store(S3Store):
             except self.ddb.exceptions.ConditionalCheckFailedException:
                 continue
 
+    def peek_next_id(self, make_id, numbers):
+        """A preview of what claim_id would hand out next, without touching the counter (so showing
+        it to HR as a suggestion never burns a number)."""
+
+        response = self.ddb.get_item(
+            TableName=self.tables["counter"], Key={"name": {"S": "employee_id"}}, ConsistentRead=True,
+        )
+        seq = int(response.get("Item", {}).get("seq", {}).get("N", "0"))
+        return make_id(seq + 1)
+
+    def claim_application(self, application_id):
+        """Reserve this exact (random) application reference with a conditional put, mirroring
+        claim_id's Draft so put_json's "must already exist" precondition can then save the real
+        submission into it. False on the (vanishingly unlikely) collision: the caller tries another."""
+
+        try:
+            self.ddb.put_item(
+                TableName=self.tables["submission"],
+                Item={
+                    "employee_id": {"S": application_id},
+                    "application_status": {"S": DRAFT},
+                    "expires_at": {"N": str(int(time.time()) + DRAFT_LIFETIME_DAYS * 86400)},
+                },
+                ConditionExpression="attribute_not_exists(employee_id)",
+            )
+            return True
+        except self.ddb.exceptions.ConditionalCheckFailedException:
+            return False
+
+    def _create_json(self, kind, key, data):
+        try:
+            self.ddb.put_item(
+                TableName=self.tables[kind], Item=to_item({**data, "employee_id": key})["M"],
+                ConditionExpression="attribute_not_exists(employee_id)",
+            )
+        except self.ddb.exceptions.ConditionalCheckFailedException:
+            raise RuntimeError(f"{key} already has a {kind}.") from None
+
+    def _delete_json(self, kind, key):
+        self.ddb.delete_item(TableName=self.tables[kind], Key={"employee_id": {"S": key}})
 
     def get_json(self, kind, employee_id):
         item = self._get_item(kind, employee_id)
@@ -1016,8 +1189,37 @@ def get_store():
     return _store
 
 
+# A submission's own, random reference before HR assigns the real employee ID (employee_portal.py's new_application_id)
+APPLICATION_REFERENCE = re.compile(r"APP-[A-Z0-9]{10}")
+
+
+def record_key(record):
+    """The record's current storage key: the real employee ID once HR has assigned one (see
+    work_details.py and hr_portal.py's update_status/save_work_details), else the random
+    application reference assigned at submission (employee_portal.py). A record saved before this
+    distinction existed has only employee_id, which this returns too."""
+
+    return record.get("employee_id") or record.get("application_id") or ""
+
+
+def has_employee_id(record):
+    """True once HR has assigned the real employee ID (on Approve): the record's current key
+    (record_key) is then an employee ID, not its application reference.
+
+    Checking this, not record.get("employee_id") directly, matters because DynamoDB's "employee_id"
+    attribute is also the item's partition key, so it holds *some* value - real or not - from the
+    moment the application is first saved; record.get("employee_id") alone cannot tell the two apart
+    on that backend, only the shape of the value can."""
+
+    key = record_key(record)
+    return bool(key) and not APPLICATION_REFERENCE.fullmatch(key)
+
+
 def save_record(record):
     """Save the record, then bring the HR tables up to date with it.
+
+    The HR tables are keyed by the real employee ID, so they are only written once HR has assigned
+    one (on Approve): before that, the record is kept under its application reference only.
 
     The record is the source of truth: if a table write fails it is logged and not raised, so
     the employee's submission is never lost; sync_tables.py rebuilds the tables from the records.
@@ -1026,7 +1228,10 @@ def save_record(record):
     from hr_onboarding import hr_tables
 
     store = get_store()
-    store.put_json("submission", record["employee_id"], record)
+    store.put_json("submission", record_key(record), record)
+
+    if not has_employee_id(record):
+        return
 
     try:
         hr_tables.sync_tables(store, record)
