@@ -19,7 +19,9 @@ scripts/ci/check_tag_immutability.sh  Refuses to build unless the ECR repo is IM
 scripts/ci/check_scan_findings.sh Compares the new image's HIGH findings to the one live on hr-onboarding-hr.
 docs/ci-cd-trust-policy.json      Who may assume the deploy role: only this repo, only the main branch.
 docs/ci-cd-permissions-policy.json  What the deploy role may do: push to one ECR repo, update code on
-                                   the two named functions, nothing else.
+                                   the two named functions (plus a read-only GetFunctionConfiguration,
+                                   kept for safety even though deploy_function.sh's own polling loop
+                                   only calls GetFunction today), nothing else.
 docs/ecr-lifecycle-policy.json    Keeps the last 10 sha-xxxxxxx images. Not applied.
 ```
 
