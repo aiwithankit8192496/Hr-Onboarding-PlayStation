@@ -1,0 +1,214 @@
+name: Deploy (merge to main)
+
+# Tests, builds the arm64 image, pushes it to ECR under a unique sha-xxxxxxx tag, checks its
+# vulnerability scan, then updates hr-onboarding-hr first (with a smoke test) and only then
+# hr-onboarding-portal (same checks). update-function-code only - never configuration, environment,
+# role or start command. Any failure after the images start changing rolls both functions back to
+# whatever they were running before this workflow started.
+#
+# Only runs on pushes to main (merges), so only main can deploy; a pull request (including from a
+# fork) is handled by ci.yml instead, which never requests AWS access at all.
+#
+# The very first job refuses to run anything else at all between 00:00 and 07:00 IST (the existing
+# nightly shutdown, when both functions are already at 0 reserved concurrency): a merge during that
+# window simply waits in ECR/git until the next run after 07:00, rather than touching AWS for nothing.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false   # never cancel a deploy partway through
+
+env:
+  AWS_REGION: ap-south-1
+  ACCOUNT_ID: "503869803380"
+  ECR_REPOSITORY: hr-onboarding
+  HR_FUNCTION: hr-onboarding-hr
+  PORTAL_FUNCTION: hr-onboarding-portal
+  # Created by the admin - see docs/CI_CD_SETUP.md. Must match the role name used there exactly.
+  OIDC_ROLE_ARN: arn:aws:iam::503869803380:role/hr-onboarding-ci-deploy
+
+jobs:
+  night-window-check:
+    name: Refuse to deploy during the 00:00-07:00 IST shutdown
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check the current time in Asia/Kolkata
+        run: |
+          HOUR=$(TZ='Asia/Kolkata' date +%H)
+          HOUR=$((10#$HOUR))   # base 10, so a leading zero (e.g. "06") is not read as octal
+          echo "Current hour in IST: $HOUR"
+          if [ "$HOUR" -lt 7 ]; then
+            echo "::error::Deploys are blocked during the night shutdown; re-run after 07:00 IST"
+            exit 1
+          fi
+
+  test:
+    name: Tests (mocked AWS only)
+    needs: night-window-check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-python@v5.3.0
+        with:
+          python-version: "3.12.16"
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest -q
+
+  build-and-push:
+    name: Build (native arm64) and push to ECR
+    needs: test
+    runs-on: ubuntu-24.04-arm   # native arm64 runner: no QEMU emulation needed for this platform
+    permissions:
+      contents: read
+      id-token: write           # for the OIDC credential exchange below
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      image_uri: ${{ steps.tag.outputs.image_uri }}
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Compute the image tag
+        id: tag
+        run: |
+          TAG="sha-$(git rev-parse --short=7 HEAD)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "image_uri=${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Assume the deploy role (OIDC - no access keys)
+        uses: aws-actions/configure-aws-credentials@v4.0.2
+        with:
+          role-to-assume: ${{ env.OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Require ECR tag immutability before building
+        run: bash scripts/ci/check_tag_immutability.sh "${{ env.ECR_REPOSITORY }}"
+
+      - name: Log in to ECR
+        run: |
+          aws ecr get-login-password --region "${{ env.AWS_REGION }}" \
+            | docker login --username AWS --password-stdin "${{ env.ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com"
+
+      - uses: docker/setup-buildx-action@v3.8.0
+
+      - name: Build and push (linux/arm64)
+        run: |
+          docker buildx build --pull --no-cache --platform linux/arm64 \
+            --provenance=false --sbom=false \
+            -t "${{ steps.tag.outputs.image_uri }}" --push .
+
+  scan-gate:
+    name: Check the vulnerability scan
+    needs: build-and-push
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: aws-actions/configure-aws-credentials@v4.0.2
+        with:
+          role-to-assume: ${{ env.OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: bash scripts/ci/check_scan_findings.sh "${{ env.ECR_REPOSITORY }}" "${{ needs.build-and-push.outputs.tag }}"
+
+  record-current:
+    name: Record the image each function runs now
+    needs: scan-gate
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    outputs:
+      hr_image_uri: ${{ steps.record.outputs.hr_image_uri }}
+      portal_image_uri: ${{ steps.record.outputs.portal_image_uri }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4.0.2
+        with:
+          role-to-assume: ${{ env.OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Read both functions' current image
+        id: record
+        run: |
+          HR_URI=$(aws lambda get-function --function-name "${{ env.HR_FUNCTION }}" --query 'Code.ImageUri' --output text)
+          PORTAL_URI=$(aws lambda get-function --function-name "${{ env.PORTAL_FUNCTION }}" --query 'Code.ImageUri' --output text)
+          echo "Before this run: $HR_FUNCTION=$HR_URI, $PORTAL_FUNCTION=$PORTAL_URI"
+          echo "hr_image_uri=$HR_URI" >> "$GITHUB_OUTPUT"
+          echo "portal_image_uri=$PORTAL_URI" >> "$GITHUB_OUTPUT"
+
+  deploy-hr:
+    name: Deploy hr-onboarding-hr
+    needs: [build-and-push, record-current]
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: aws-actions/configure-aws-credentials@v4.0.2
+        with:
+          role-to-assume: ${{ env.OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: bash scripts/ci/deploy_function.sh "${{ env.HR_FUNCTION }}" "${{ needs.build-and-push.outputs.image_uri }}"
+      - run: bash scripts/ci/smoke_test.sh "${{ env.HR_FUNCTION }}"
+
+  deploy-portal:
+    name: Deploy hr-onboarding-portal
+    needs: [build-and-push, deploy-hr]
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: aws-actions/configure-aws-credentials@v4.0.2
+        with:
+          role-to-assume: ${{ env.OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: bash scripts/ci/deploy_function.sh "${{ env.PORTAL_FUNCTION }}" "${{ needs.build-and-push.outputs.image_uri }}"
+      - run: bash scripts/ci/smoke_test.sh "${{ env.PORTAL_FUNCTION }}"
+
+  rollback-on-failure:
+    name: Roll both functions back (only runs if a deploy step above failed)
+    needs: [record-current, deploy-hr, deploy-portal]
+    if: ${{ failure() && needs.record-current.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: aws-actions/configure-aws-credentials@v4.0.2
+        with:
+          role-to-assume: ${{ env.OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Restore hr-onboarding-hr
+        run: bash scripts/ci/deploy_function.sh "${{ env.HR_FUNCTION }}" "${{ needs.record-current.outputs.hr_image_uri }}"
+      - name: Restore hr-onboarding-portal
+        run: bash scripts/ci/deploy_function.sh "${{ env.PORTAL_FUNCTION }}" "${{ needs.record-current.outputs.portal_image_uri }}"
+      - run: echo "::error::Deploy failed and has been rolled back. Both functions are back on their previous image. This run is marked failed on purpose."
+
+  verify-same-tag:
+    name: Confirm both functions end on the same image
+    needs: [night-window-check, record-current, deploy-hr, deploy-portal, rollback-on-failure]
+    # Only once we actually got past the night check: no AWS call at all if we stopped there.
+    if: always() && needs.night-window-check.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4.0.2
+        with:
+          role-to-assume: ${{ env.OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Compare
+        run: |
+          HR_URI=$(aws lambda get-function --function-name "${{ env.HR_FUNCTION }}" --query 'Code.ImageUri' --output text)
+          PORTAL_URI=$(aws lambda get-function --function-name "${{ env.PORTAL_FUNCTION }}" --query 'Code.ImageUri' --output text)
+          echo "$HR_FUNCTION=$HR_URI"
+          echo "$PORTAL_FUNCTION=$PORTAL_URI"
+          if [ "$HR_URI" != "$PORTAL_URI" ]; then
+            echo "::error::The two functions ended on different images. This should never happen - investigate by hand before merging anything else."
+            exit 1
+          fi
+          echo "Both functions are on the same image."

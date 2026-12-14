@@ -1,0 +1,37 @@
+name: CI (pull requests)
+
+# Tests only - never a deploy, never an AWS credential. The suite is fully mocked (moto for S3/
+# DynamoDB; nothing calls the real Gemini API either), so this workflow needs no secrets at all.
+# A pull request from a fork runs with the restricted, read-only token GitHub gives fork PRs by
+# default (this is the plain `pull_request` trigger, never `pull_request_target`), so there would
+# be nothing for it to misuse even if it tried: no OIDC role is ever requested here.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (mocked AWS only, no network)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@v4.2.2
+
+      - name: Set up Python (matches the Dockerfile's base image)
+        uses: actions/setup-python@v5.3.0
+        with:
+          python-version: "3.12.16"
+
+      - name: Install the app and its test dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Run the full test suite
+        run: python -m pytest -q

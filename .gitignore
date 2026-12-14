@@ -17,6 +17,18 @@ Data/Rohan mehta/
 Data/Tanmay/
 Data/intellipaat-certificate.pdf
 
+# No personal/test data or local build output in the repo (CI/CD hardening).
+# samples/hr_tables/*.csv is already tracked and known to be synthetic sample
+# data - these entries only stop *new* files like it from ever being added.
+.env*
+*.csv
+*.parquet
+*.tar
+diff_tracked.txt
+test-output/
+test_output/
+local-data/
+
 # --- GitHub Python template ---
 # Byte-compiled / optimized / DLL files
 __pycache__/

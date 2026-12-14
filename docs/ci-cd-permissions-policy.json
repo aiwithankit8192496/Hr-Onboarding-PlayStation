@@ -1,0 +1,19 @@
+{"Version": "2012-10-17", "Statement": [
+  {"Sid": "EcrAuth", "Effect": "Allow",
+   "Action": "ecr:GetAuthorizationToken",
+   "Resource": "*"},
+  {"Sid": "EcrPushAndRead", "Effect": "Allow",
+   "Action": [
+     "ecr:BatchCheckLayerAvailability", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart",
+     "ecr:CompleteLayerUpload", "ecr:PutImage",
+     "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer",
+     "ecr:DescribeRepositories", "ecr:DescribeImages", "ecr:DescribeImageScanFindings"
+   ],
+   "Resource": "arn:aws:ecr:ap-south-1:503869803380:repository/hr-onboarding"},
+  {"Sid": "DeployTheTwoFunctionsOnly", "Effect": "Allow",
+   "Action": ["lambda:GetFunction", "lambda:UpdateFunctionCode", "lambda:InvokeFunction"],
+   "Resource": [
+     "arn:aws:lambda:ap-south-1:503869803380:function:hr-onboarding-hr",
+     "arn:aws:lambda:ap-south-1:503869803380:function:hr-onboarding-portal"
+   ]}
+]}

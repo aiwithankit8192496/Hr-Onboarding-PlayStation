@@ -1,0 +1,88 @@
+name: Rollback (manual)
+
+# Manually point both functions at a specific image tag already in ECR. Only runs against the main
+# branch (workflow_dispatch always runs the workflow file as it exists on the branch you pick, and
+# the OIDC trust policy below only allows the main branch's ref to assume the deploy role), so this
+# cannot be triggered from a fork or a feature branch.
+#
+# Unlike deploy.yml, a rollback is allowed at any hour, including the 00:00-07:00 IST shutdown - see
+# the "Check whether this is during the nightly shutdown" step below for what that changes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "The image tag to roll both functions back to (for example sha-1a2b3c4). Must already exist in ECR."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  ACCOUNT_ID: "503869803380"
+  ECR_REPOSITORY: hr-onboarding
+  HR_FUNCTION: hr-onboarding-hr
+  PORTAL_FUNCTION: hr-onboarding-portal
+  OIDC_ROLE_ARN: arn:aws:iam::503869803380:role/hr-onboarding-ci-deploy
+
+jobs:
+  rollback:
+    name: Roll back to ${{ inputs.image_tag }}
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - uses: aws-actions/configure-aws-credentials@v4.0.2
+        with:
+          role-to-assume: ${{ env.OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Confirm the image tag exists in ECR before touching anything
+        run: |
+          aws ecr describe-images --repository-name "${{ env.ECR_REPOSITORY }}" \
+            --image-ids imageTag="${{ inputs.image_tag }}" >/dev/null
+
+      # A rollback is allowed at night (the "undo a bad deploy right now" case can't wait for 7am),
+      # unlike deploy.yml's normal pipeline. But both functions are forced to 0 reserved concurrency
+      # from 00:00-07:00 IST, so a health check can never succeed in that window - that's the
+      # existing night switch working, not this rollback failing. Warn clearly and let the health
+      # check's own failure be ignored only in that window, rather than mask the update itself.
+      - name: Check whether this is during the nightly shutdown
+        id: night
+        run: |
+          HOUR=$(TZ='Asia/Kolkata' date +%H)
+          HOUR=$((10#$HOUR))
+          if [ "$HOUR" -lt 7 ]; then
+            echo "is_night=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::This is during the 00:00-07:00 IST shutdown. The code update below still works, but each function's health check cannot run (reserved concurrency is 0 by design) and is expected to fail - that failure is ignored below, not treated as a rollback failure."
+          else
+            echo "is_night=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Roll back hr-onboarding-hr
+        run: bash scripts/ci/deploy_function.sh "${{ env.HR_FUNCTION }}" "${{ env.ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }}:${{ inputs.image_tag }}"
+      - name: Health check hr-onboarding-hr
+        continue-on-error: ${{ steps.night.outputs.is_night == 'true' }}
+        run: bash scripts/ci/smoke_test.sh "${{ env.HR_FUNCTION }}"
+
+      - name: Roll back hr-onboarding-portal
+        run: bash scripts/ci/deploy_function.sh "${{ env.PORTAL_FUNCTION }}" "${{ env.ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }}:${{ inputs.image_tag }}"
+      - name: Health check hr-onboarding-portal
+        continue-on-error: ${{ steps.night.outputs.is_night == 'true' }}
+        run: bash scripts/ci/smoke_test.sh "${{ env.PORTAL_FUNCTION }}"
+
+      - name: Done
+        run: |
+          if [ "${{ steps.night.outputs.is_night }}" = "true" ]; then
+            echo "::warning::Both functions are now on ${{ inputs.image_tag }}. Health checks were skipped/ignored (night shutdown); confirm each one answers after 07:00 IST."
+          else
+            echo "Both functions are now on ${{ inputs.image_tag }}, and both passed their health check."
+          fi
