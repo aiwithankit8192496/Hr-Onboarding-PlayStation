@@ -298,10 +298,21 @@ def apply_work_details(store, record, details):
     """Validate and apply department, designation, Report to and (most notably) the Employee ID to
     `record`, right away, whatever the application's status - the real data is renamed immediately
     if the Employee ID changed (work_details.rename_employee_id). Returns (message, status_code) if
-    anything was wrong or the rename failed, else None (the record has been saved either way)."""
+    anything was wrong or a step failed, else None (the record has been saved either way).
+
+    Every failure here logs exactly one line naming the step, so a 500 is never silent: jsonlog
+    already carries the employee ID, and log.exception adds the error's type and where it was
+    raised (jsonlog.py) - never the error's own text, which could quote what was being read."""
 
     current_key = storage.record_key(record)
-    wrong = work_details.problems(current_key, details, work_details.directory(store))
+
+    try:
+        people = work_details.directory(store)
+    except Exception:
+        log.exception("Work details: could not read the employee directory")
+        return "Could not check work details right now. Please try again.", 500
+
+    wrong = work_details.problems(current_key, details, people)
 
     if wrong:
         return " ".join(wrong), 400
@@ -314,17 +325,28 @@ def apply_work_details(store, record, details):
             new_id = work_details.finalize_employee_id(store, candidate)
         except ValueError as error:
             return str(error), 400
+        except Exception:
+            log.exception("Work details: could not check the Employee ID")
+            return "Could not check the Employee ID right now. Please try again.", 500
 
-    changes = work_details.apply(record, details)
+    try:
+        changes = work_details.apply(record, details)
+    except Exception:
+        log.exception("Work details: could not record the change")
+        return "Could not save work details right now. Please try again.", 500
 
     if new_id:
         try:
             work_details.rename_employee_id(store, record, new_id)
         except Exception:
-            log.exception("Could not rename the employee to %s", new_id)
+            log.exception("Work details: could not rename the employee to %s", new_id)
             return "Could not change this Employee ID. Please try again.", 500
     elif changes:
-        save_record(record)
+        try:
+            save_record(record)
+        except Exception:
+            log.exception("Work details: could not save")
+            return "Could not save work details right now. Please try again.", 500
 
     return None
 
@@ -332,6 +354,7 @@ def apply_work_details(store, record, details):
 async def update_status(request: Request):
 
     employee_id = request.path_params["employee_id"]
+    jsonlog.set_employee(employee_id)
     record = load_record(employee_id)
 
     if record is None:
@@ -350,37 +373,43 @@ async def update_status(request: Request):
     # Work details sent with the decision (Approve with "Report to" set): checked first, saved with it.
     details = body.get("work_details") if isinstance(body, dict) else None
 
-    if isinstance(details, dict):
-        wrong = work_details.problems(employee_id, details, work_details.directory(storage.get_store()))
+    try:
+        if isinstance(details, dict):
+            wrong = work_details.problems(employee_id, details, work_details.directory(storage.get_store()))
 
-        if wrong:
-            return JSONResponse({"error": " ".join(wrong)}, status_code=400)
+            if wrong:
+                return JSONResponse({"error": " ".join(wrong)}, status_code=400)
 
-    if status == "Approved" and open_flags(record):
-        return JSONResponse(
-            {"error": "This application has open flags. Wait for the employee to send the changes back first."},
-            status_code=409,
-        )
+        if status == "Approved" and open_flags(record):
+            return JSONResponse(
+                {"error": "This application has open flags. Wait for the employee to send the changes back first."},
+                status_code=409,
+            )
 
-    if isinstance(details, dict):
-        error = apply_work_details(storage.get_store(), record, details)
+        if isinstance(details, dict):
+            error = apply_work_details(storage.get_store(), record, details)
 
-        if error:
-            message, status_code = error
-            return JSONResponse({"error": message}, status_code=status_code)
+            if error:
+                message, status_code = error
+                return JSONResponse({"error": message}, status_code=status_code)
 
-    # Whether it came with this decision or was already set earlier with Update
-    if status == "Approved" and not storage.has_employee_id(record):
-        return JSONResponse({"error": "Assign an Employee ID before approving."}, status_code=400)
+        # Whether it came with this decision or was already set earlier with Update
+        if status == "Approved" and not storage.has_employee_id(record):
+            return JSONResponse({"error": "Assign an Employee ID before approving."}, status_code=400)
 
-    record["application_status"] = status
-    record["reviewed_at"] = datetime.datetime.now().isoformat()
+        record["application_status"] = status
+        record["reviewed_at"] = datetime.datetime.now().isoformat()
 
-    save_record(record)
-    jsonlog.set_employee(storage.record_key(record))
-    log.info("HR set the application to %s", status)  # Approved, Rejected or Pending
+        save_record(record)
+        jsonlog.set_employee(storage.record_key(record))
+        log.info("HR set the application to %s", status)  # Approved, Rejected or Pending
 
-    return JSONResponse(detail_payload(record))
+        return JSONResponse(detail_payload(record))
+    except Exception:
+        # apply_work_details logs each of its own steps; this is the safety net for anything
+        # else in the path (for example building the response below it).
+        log.exception("Decision (%s) failed", status)
+        return JSONResponse({"error": "Could not save this decision right now. Please try again."}, status_code=500)
 
 
 async def save_verification(request: Request):
@@ -422,7 +451,11 @@ async def save_verification(request: Request):
 async def work_details_options(request: Request):
     """Departments, designation suggestions and the employees "Report to" can point at (id, name, designation)."""
 
-    return JSONResponse(work_details.options(storage.get_store()))
+    try:
+        return JSONResponse(work_details.options(storage.get_store()))
+    except Exception:
+        log.exception("Work details: could not load the dropdown options")
+        return JSONResponse({"error": "Could not load Work details right now. Please try again."}, status_code=500)
 
 
 async def save_work_details(request: Request):
@@ -432,6 +465,7 @@ async def save_work_details(request: Request):
     apply_work_details); the front end confirms with HR first when one is already approved."""
 
     employee_id = request.path_params["employee_id"]
+    jsonlog.set_employee(employee_id)
     record = load_record(employee_id)
 
     if record is None:
@@ -445,15 +479,21 @@ async def save_work_details(request: Request):
     if not isinstance(body, dict) or set(body) - set(work_details.FIELDS):
         return JSONResponse({"error": "Send employee_id, department, designation and manager_id only."}, status_code=400)
 
-    error = apply_work_details(storage.get_store(), record, body)
+    try:
+        error = apply_work_details(storage.get_store(), record, body)
 
-    if error:
-        message, status_code = error
-        return JSONResponse({"error": message}, status_code=status_code)
+        if error:
+            message, status_code = error
+            return JSONResponse({"error": message}, status_code=status_code)
 
-    jsonlog.set_employee(storage.record_key(record))
+        jsonlog.set_employee(storage.record_key(record))
 
-    return JSONResponse(detail_payload(record))
+        return JSONResponse(detail_payload(record))
+    except Exception:
+        # apply_work_details logs each of its own steps; this is the safety net for anything
+        # else in the path (for example building the response below it).
+        log.exception("Work details: request failed")
+        return JSONResponse({"error": "Could not save work details right now. Please try again."}, status_code=500)
 
 
 def open_flags(record):

@@ -1,0 +1,15 @@
+{"Version": "2012-10-17", "Statement": [
+  {"Sid": "EmployeeIdCounterOnly", "Effect": "Allow",
+   "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem"],
+   "Resource": "arn:aws:dynamodb:ap-south-1:503869803380:table/hr-onboarding-counters",
+   "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["employee_id"]}}},
+  {"Sid": "FormsWriteOnRename", "Effect": "Allow",
+   "Action": ["dynamodb:PutItem", "dynamodb:DeleteItem"],
+   "Resource": "arn:aws:dynamodb:ap-south-1:503869803380:table/hr-onboarding-forms"},
+  {"Sid": "ApplicationsDeleteOnRollback", "Effect": "Allow",
+   "Action": "dynamodb:DeleteItem",
+   "Resource": "arn:aws:dynamodb:ap-south-1:503869803380:table/hr-onboarding-applications"},
+  {"Sid": "DocumentsWriteAndDeleteOnRename", "Effect": "Allow",
+   "Action": ["s3:PutObject", "s3:DeleteObject"],
+   "Resource": "arn:aws:s3:::igtpl-hr-onboarding-docs-2026/onboarding/employees/*"}
+]}

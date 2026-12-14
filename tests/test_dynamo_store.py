@@ -901,6 +901,38 @@ class HrPortalTests(AwsTestCase):
         self.assertIsNone(self.store.get_json("submission", "IGTPL800"))
         self.assertNotIn("onboarding/employees/IGTPL800/documents/pan.jpg", keys)
 
+    def test_an_unexpected_update_failure_logs_one_line_and_tells_hr_clearly(self):
+        """A failure nobody anticipated (here, reading the employee directory) must not escape as a
+        bare 500 with nothing in the log: exactly one ERROR line, naming the employee and the step,
+        the exception's type but never its own text, and a readable message back to HR."""
+
+        app_id = "APP-TESTFLOW06"
+        self.store.claim_application(app_id)
+        self.store.put_json("submission", app_id, {
+            "application_id": app_id, "application_status": "New", "access_token": "tok7",
+            "personal_information": {"name": "New Hire"},
+        })
+
+        self.sign_in()
+        result = {}
+        with mock.patch("hr_onboarding.work_details.directory", side_effect=RuntimeError("boom - secret detail")):
+            lines = self.logged(lambda: result.update(reply=self.client.post(
+                f"/api/employees/{app_id}/work-details",
+                json={"employee_id": "", "department": "Data & AI", "designation": "", "manager_id": ""},
+            )))
+
+        reply = result["reply"]
+        self.assertEqual(reply.status_code, 500)
+        self.assertTrue(reply.json().get("error"))
+        self.assertNotIn("Request failed", reply.json()["error"])
+
+        errors = [line for line in lines if line["levelname"] == "ERROR"]
+        self.assertEqual(len(errors), 1, lines)
+        self.assertIn("employee directory", errors[0]["message"])
+        self.assertEqual(errors[0]["employee_id"], app_id)
+        self.assertEqual(errors[0]["error_type"], "RuntimeError")
+        self.assertNotIn("secret detail", json.dumps(errors[0]))
+
     def test_needs_the_login(self):
         self.assertEqual(self.client.get("/api/employees/IGTPL001/documents/pan").status_code, 401)
         self.assertEqual(self.client.get("/api/employees").status_code, 401)
